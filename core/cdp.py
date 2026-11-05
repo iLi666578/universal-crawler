@@ -53,7 +53,7 @@ def _session(url: str, profile_dir: str, headed: bool, launch_timeout: float = 1
         args[1:1] = ["--headless=new", "--disable-gpu", "--hide-scrollbars",
                      "--disable-background-networking"]
 
-    flags = 0 if headed else subprocess.CREATE_NO_WINDOW
+    flags = 0 if headed else getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 creationflags=flags)
@@ -80,7 +80,7 @@ def _session(url: str, profile_dir: str, headed: bool, launch_timeout: float = 1
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                 capture_output=True, timeout=10,
-                creationflags=subprocess.CREATE_NO_WINDOW,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except Exception:
             pass

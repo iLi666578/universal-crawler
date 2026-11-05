@@ -17,6 +17,7 @@ build/
 dist/
 *.spec
 *.exe
+*.zip
 
 # 编辑器
 .vscode/

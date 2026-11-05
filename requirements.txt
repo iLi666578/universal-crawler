@@ -5,6 +5,10 @@ PyYAML>=6.0
 fastapi>=0.110
 uvicorn[standard]>=0.27
 
+# 「真实窗口」模式通过 DevTools 协议取 DOM，直接用到这个库。
+# uvicorn[standard] 会顺带装上，但直接依赖就该单独列出来。
+websockets>=13.0
+
 # 桌面壳：把界面包成独立窗口的应用
 pywebview>=5.0
 

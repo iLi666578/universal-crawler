@@ -519,20 +519,30 @@
   /* ---------------- 连接 ---------------- */
 
   async function boot() {
-    try {
-      const res = await fetch(API + '/api/health');
-      if (!res.ok) throw new Error(res.status);
-      const data = await res.json();
-      $('healthDot').className = 'dot ok';
-      $('healthText').textContent = '后端已连接';
-      await loadAdapters();
-      refreshStorage();
-    } catch (err) {
-      $('healthDot').className = 'dot bad';
-      $('healthText').textContent = '后端未连接';
-      $('emptyHint').innerHTML =
-        '连不上服务。在项目目录执行 <code>python api.py</code>，再打开 http://127.0.0.1:8000';
+    $('healthDot').className = 'dot';
+    $('healthText').textContent = '连接中…';
+
+    // 双击 start.bat 时浏览器可能比服务先起来，多等几秒再判定失败，
+    // 否则第一次打开就是一屏"后端未连接"。
+    for (let attempt = 0; attempt < 12; attempt++) {
+      try {
+        const res = await fetch(API + '/api/health');
+        if (!res.ok) throw new Error(res.status);
+        const data = await res.json();
+        $('healthDot').className = 'dot ok';
+        $('healthText').textContent = '后端已连接';
+        await loadAdapters();
+        refreshStorage();
+        return;
+      } catch (err) {
+        await new Promise((resolve) => setTimeout(resolve, 700));
+      }
     }
+
+    $('healthDot').className = 'dot bad';
+    $('healthText').textContent = '后端未连接';
+    $('emptyHint').innerHTML =
+      '连不上服务。双击项目里的 <code>start.bat</code>，或在项目目录执行 <code>python api.py</code>，再刷新本页。';
   }
 
   async function loadAdapters() {

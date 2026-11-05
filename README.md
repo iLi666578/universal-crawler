@@ -2,21 +2,44 @@
 
 给一个网址，自动识别列表并把数据抓成表格。也能按预先配好的适配器定时采集。
 
+## 先看这里：运行需要什么
+
+| 项目 | 要求 | 说明 |
+|---|---|---|
+| 系统 | **Windows 10 / 11** | 桌面窗口、无头渲染、快捷方式都用到了 Windows 特有的调用 |
+| Python | **3.10 或更新** | 代码里用了 `int \| None` 这种写法，3.9 会直接语法错误 |
+| 浏览器 | 系统自带的 **Edge**（或 Chrome） | 只有 JS 渲染的页面才用得上，静态页不需要 |
+| 网络 | 首次运行要能装依赖 | 装不上就换国内镜像，命令在下面 |
+
 ## 三种用法
 
-**一、双击桌面图标**（推荐）
+**一、解压后双击 `start.bat`**（从源码运行，最省事）
 
-`翔的爬虫.exe` 是单文件程序，双击就是独立窗口，不需要装 Python。
+它会检查 Python 版本 → 建一个独立的 `.venv` → 装依赖 → 启动服务并打开浏览器。
+依赖只装进 `.venv`，不污染系统环境；以后再双击就直接启动，几秒钟的事。
+第一次要等几分钟。
+
+**二、打包成 exe 发给别人**
+
+`翔的爬虫.exe` 是单文件程序，双击就是独立窗口，**对方不需要装 Python**。
+自己打包：
+
+```bash
+python tools/build_exe.py        # 产出 翔的爬虫.exe（约 24 MB）
+python tools/make_shortcut.py    # 顺便在桌面建个带图标的快捷方式
+```
+
 首次运行会在 exe 旁边自动生成 `adapters/`、`out/`、`.state/` 三个目录。
 
-**二、网页控制台**
+**三、手动启动 / 命令行**
 
 ```bash
 pip install -r requirements.txt
 python api.py          # 打开 http://127.0.0.1:8000
-```
 
-**三、命令行**
+# 依赖装不上时换镜像
+pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+```
 
 ```bash
 python cli.py list                                    # 看有哪些站点适配器
@@ -309,12 +332,16 @@ GET  /api/jobs/{id}/csv       下载 CSV
 ## 目录
 
 ```
+start.bat       一键启动：查 Python、建 venv、装依赖、开服务
 core/
   fetch.py      HTTP：UA、重试、退避、限速、编码嗅探
   jsonpath.py   极简路径取值，a.b[0].c / a.b[*].c
   adapter.py    YAML → 取数 / 取条目 / 字段映射
   discover.py   自动识别：找列表、认字段、反推选择器
   universal.py  通用抓取：静态优先，必要时用 Edge 无头渲染
+  blocked.py    判断"0 条"是反爬、登录墙、接口改版还是真没数据
+  session.py    登录态：每个站点一个独立浏览器配置目录
+  cdp.py        DevTools 协议：真实窗口渲染、按钮翻页、滚动加载
   storage.py    CSV 追加写入 + SQLite 去重
   runner.py     翻页调度、进度回调、结果收集
   paths.py      打包前后的路径解析
@@ -328,6 +355,9 @@ tools/
   make_icon.py      生成图标
   make_shortcut.py  写桌面快捷方式
   probe_discover.py 在真实站点上检验识别率
+  probe_blocked.py  用假站点验证反爬判定
+  preview_viz.py    图表与导出效果截图
+  preview_ui.py     真浏览器点一遍界面并截图
 cli.py          命令行入口
 ```
 
