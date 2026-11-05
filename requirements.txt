@@ -1,7 +1,10 @@
+# 运行必需。start.bat 会把它装进 .venv
 requests>=2.31
 beautifulsoup4>=4.12
 lxml>=5.0
 PyYAML>=6.0
+
+# Web 控制台
 fastapi>=0.110
 uvicorn[standard]>=0.27
 
@@ -9,9 +12,5 @@ uvicorn[standard]>=0.27
 # uvicorn[standard] 会顺带装上，但直接依赖就该单独列出来。
 websockets>=13.0
 
-# 桌面壳：把界面包成独立窗口的应用
+# 桌面外壳：把界面包成独立窗口（app.py）
 pywebview>=5.0
-
-# 生成图标与桌面快捷方式（tools/ 下两个脚本用）
-pillow>=10.0
-pylnk3>=1.1

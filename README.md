@@ -22,9 +22,10 @@
 **二、打包成 exe 发给别人**
 
 `翔的爬虫.exe` 是单文件程序，双击就是独立窗口，**对方不需要装 Python**。
-自己打包：
+自己打包（先装打包依赖，见文末「打包 / 装到桌面」）：
 
 ```bash
+pip install -r requirements-tools.txt
 python tools/build_exe.py        # 产出 翔的爬虫.exe（约 24 MB）
 python tools/make_shortcut.py    # 顺便在桌面建个带图标的快捷方式
 ```
@@ -252,7 +253,12 @@ html 用 `sel` + `attr`。完整说明写在 `_template.yaml` 的注释里。
 
 ## 打包 / 装到桌面
 
+打包相关的东西（Pillow、pylnk3、PyInstaller）没有塞进运行依赖，
+先单独装一次：
+
 ```bash
+pip install -r requirements-tools.txt
+
 python tools/build_exe.py        # 打出 翔的爬虫.exe（约 24 MB）
 python tools/make_shortcut.py    # 在桌面创建带图标的快捷方式
 python tools/make_icon.py        # 重新生成图标

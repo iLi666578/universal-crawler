@@ -1,0 +1,15 @@
+# 只有打包 / 生成图标 / 建快捷方式时才需要。
+#   pip install -r requirements-tools.txt
+#
+# 普通使用（双击 start.bat）不需要装这些。
+-r requirements.txt
+
+# tools/make_icon.py 画图标
+pillow>=10.0
+
+# tools/make_shortcut.py 写 .lnk。注意：这个库的稳定版最高就是 0.4.3，
+# 写 >=1.1 会直接装不上（1.0.0a1 是预发布版，pip 默认不选）。
+pylnk3>=0.4.3
+
+# tools/build_exe.py 打包单文件 exe
+pyinstaller>=6.0

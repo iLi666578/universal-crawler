@@ -8,7 +8,7 @@ echo   crawl - web scraping console
 echo ============================================
 echo.
 
-rem ---- 1. locate python -------------------------------------------------
+rem ---- 1. locate python ------------------------------------------------
 set "PY="
 where python >nul 2>nul
 if not errorlevel 1 set "PY=python"
@@ -25,43 +25,55 @@ if not defined PY (
   exit /b 1
 )
 
-rem ---- 2. version check ------------------------------------------------
-%PY% -c "import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)"
+%PY% -c "import sys;sys.exit(0 if sys.version_info>=(3,10) else 1)"
 if errorlevel 1 (
   echo [!] Python 3.10 or newer is required. Current:
-  %PY% -c "import sys; print('    ' + sys.version.split()[0])"
+  %PY% -c "import sys;print('    '+sys.version.split()[0])"
   echo.
   pause
   exit /b 1
 )
 for /f "delims=" %%v in ('%PY% -c "import sys;print(sys.version.split()[0])"') do set "PYVER=%%v"
-echo [1/3] Python %PYVER%  ok
+echo [1/3] Python %PYVER%
 
-rem ---- 3. virtual env --------------------------------------------------
+rem ---- 2. virtual env + dependencies ------------------------------------
 if not exist ".venv\Scripts\python.exe" (
-  echo [2/3] First run: creating .venv and installing dependencies...
-  echo       This takes a few minutes. Do not close this window.
+  echo [2/3] First run: creating .venv ...
   %PY% -m venv .venv
   if errorlevel 1 (
     echo [!] Failed to create virtual environment.
     pause
     exit /b 1
   )
-) else (
-  echo [2/3] .venv  ok
 )
 
-".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r requirements.txt
+set "NEED_INSTALL=1"
+".venv\Scripts\python.exe" -c "import fastapi,uvicorn,yaml,bs4,requests,lxml,websockets,webview" >nul 2>nul
 if errorlevel 1 (
-  echo.
-  echo [!] Dependency install failed. Try a mirror:
-  echo     .venv\Scripts\python.exe -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
-  echo.
-  pause
-  exit /b 1
+  rem something is missing, install below
+) else (
+  ".venv\Scripts\python.exe" -c "import hashlib,pathlib,sys;p=pathlib.Path('requirements.txt');s=pathlib.Path('.venv/.req-stamp');sys.exit(0 if s.exists() and s.read_text().strip()==hashlib.md5(p.read_bytes()).hexdigest() else 1)" >nul 2>nul
+  if not errorlevel 1 set "NEED_INSTALL=0"
 )
 
-rem ---- 4. run ----------------------------------------------------------
+if "%NEED_INSTALL%"=="1" (
+  echo [2/3] Installing dependencies ...
+  echo       First time takes a few minutes.
+  ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r requirements.txt
+  if errorlevel 1 (
+    echo.
+    echo [!] Install failed. Try a domestic mirror:
+    echo     .venv\Scripts\python.exe -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+    echo.
+    pause
+    exit /b 1
+  )
+  ".venv\Scripts\python.exe" -c "import hashlib,pathlib;pathlib.Path('.venv/.req-stamp').write_text(hashlib.md5(pathlib.Path('requirements.txt').read_bytes()).hexdigest())"
+) else (
+  echo [2/3] dependencies ready
+)
+
+rem ---- 3. run ----------------------------------------------------------
 echo [3/3] Starting  http://127.0.0.1:8000
 echo       Close this window to stop the service.
 echo.
