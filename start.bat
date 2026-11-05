@@ -59,14 +59,19 @@ if errorlevel 1 (
 if "%NEED_INSTALL%"=="1" (
   echo [2/3] Installing dependencies ...
   echo       First time takes a few minutes.
-  ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r requirements.txt
+  rem Try the official index first, but fail fast instead of hanging.
+  ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q --timeout 15 --retries 1 -r requirements.txt
   if errorlevel 1 (
-    echo.
-    echo [!] Install failed. Try a domestic mirror:
-    echo     .venv\Scripts\python.exe -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
-    echo.
-    pause
-    exit /b 1
+    echo       Official index unreachable, switching to Tsinghua mirror ...
+    ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q --timeout 30 -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+    if errorlevel 1 (
+      echo.
+      echo [!] Install failed. Run this by hand to see the real error:
+      echo     .venv\Scripts\python.exe -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+      echo.
+      pause
+      exit /b 1
+    )
   )
   ".venv\Scripts\python.exe" -c "import hashlib,pathlib;pathlib.Path('.venv/.req-stamp').write_text(hashlib.md5(pathlib.Path('requirements.txt').read_bytes()).hexdigest())"
 ) else (
