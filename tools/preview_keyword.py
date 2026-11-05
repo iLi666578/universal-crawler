@@ -4,7 +4,12 @@
 
 不联网、不启动服务：把前端脚本原样抽出来，去掉 boot()，
 在 IIFE 内部注入一份模拟的 /rows 响应后直接渲染结果表格，
-再用 Edge 无头截图。用来肉眼确认命中高亮、命中列、提示文案的版式。
+再用 Edge 无头截图。生成两张图：
+
+    keyword.png          通用抓取面板的命中效果
+    keyword-adapter.png  站点适配器面板的命中效果（另一条渲染路径）
+
+用来肉眼确认常驻关键词栏、命中高亮、命中列、提示文案的版式。
 """
 
 from __future__ import annotations
@@ -55,6 +60,28 @@ PREVIEW_JS = r"""
   });
 """
 
+# 站点适配器走的是另一条渲染函数，关键词栏常驻之后它也得能用
+PREVIEW_ADAPTER_JS = PREVIEW_JS.replace(
+    "  renderTableFromJob('probe', [], [], {\n"
+    "    visible: false, method: 'http', logged_in: false,\n"
+    "    requested_pages: 1, pages: 1, elapsed: 1.2, stopped_reason: null\n"
+    "  });",
+    "  renderAdapterRows('probe', {\n"
+    "    written: 4, parsed: 4, duplicate: 0, elapsed: 1.2,\n"
+    "    requests: [], page_log: [], same_request: false, stalled_pages: 0\n"
+    "  });",
+).replace("show($('uPanel'), true);", "show($('panel'), true);")
+
+# replace 没匹配上时会静默产出一份和通用模式一样的预览，必须挡住
+assert PREVIEW_ADAPTER_JS != PREVIEW_JS, "适配器预览脚本替换失败"
+assert "renderAdapterRows('probe'" in PREVIEW_ADAPTER_JS, "适配器预览没切到 renderAdapterRows"
+assert "show($('panel'), true)" in PREVIEW_ADAPTER_JS, "适配器预览没切到 panel"
+
+PAGES = [
+    ("keyword.html", "keyword.png", PREVIEW_JS),
+    ("keyword-adapter.html", "keyword-adapter.png", PREVIEW_ADAPTER_JS),
+]
+
 
 def main() -> int:
     html = open(HTML, encoding="utf-8").read()
@@ -63,37 +90,38 @@ def main() -> int:
         print("没找到前端脚本")
         return 1
 
-    # 必须替换掉 boot() 本身：预览代码要留在 IIFE 内部才拿得到 $ / show / renderTableFromJob
-    script = match.group(2).replace("boot();", PREVIEW_JS)
-    page_html = (
-        html[: match.start()]
-        + match.group(1)
-        + script
-        + match.group(3)
-        + html[match.end() :]
-    )
-
     os.makedirs(OUT_DIR, exist_ok=True)
-    page = os.path.join(OUT_DIR, "keyword.html")
-    with open(page, "w", encoding="utf-8") as fh:
-        fh.write(page_html)
+    for page_name, png_name, preview_js in PAGES:
+        # 必须替换掉 boot() 本身：预览代码要留在 IIFE 内部才拿得到 $ / show / renderTableFromJob
+        script = match.group(2).replace("boot();", preview_js)
+        page_html = (
+            html[: match.start()]
+            + match.group(1)
+            + script
+            + match.group(3)
+            + html[match.end() :]
+        )
+        page = os.path.join(OUT_DIR, page_name)
+        with open(page, "w", encoding="utf-8") as fh:
+            fh.write(page_html)
 
-    if not os.path.exists(BROWSER):
-        print("没找到 Edge，跳过截图；预览页已生成：", page)
-        return 0
+        if not os.path.exists(BROWSER):
+            print("没找到 Edge，跳过截图；预览页已生成：", page)
+            continue
 
-    png = os.path.join(OUT_DIR, "keyword.png")
-    subprocess.run(
-        [
-            BROWSER, "--headless=new", "--disable-gpu", "--hide-scrollbars",
-            "--virtual-time-budget=3000", "--window-size=1500,1150",
-            "--screenshot=" + png,
-            "file:///" + page.replace("\\", "/"),
-        ],
-        timeout=90,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    print("截图：", png, "%.0f KB" % (os.path.getsize(png) / 1024))
+        png = os.path.join(OUT_DIR, png_name)
+        subprocess.run(
+            [
+                BROWSER, "--headless=new", "--disable-gpu", "--hide-scrollbars",
+                "--virtual-time-budget=3000", "--window-size=1500,1150",
+                "--user-data-dir=" + os.path.join(OUT_DIR, "profile-" + page_name),
+                "--screenshot=" + png,
+                "file:///" + page.replace("\\", "/"),
+            ],
+            timeout=90,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        print("截图：", png, "%.0f KB" % (os.path.getsize(png) / 1024))
     return 0
 
 
