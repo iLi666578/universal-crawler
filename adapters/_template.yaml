@@ -1,0 +1,70 @@
+# 适配器模板 —— 复制这个文件改名，改掉 url 和 items 就是新站点
+# 文件名以下划线开头的不会出现在 `cli.py list` 里
+
+name: 站点名称-栏目名称
+
+# ---------------------------------------------------------------- 数据源
+source:
+  # json：接口返回结构化数据（首选，快且稳）
+  # html：只能解析页面 DOM（慢，且选择器会被改版打烂）
+  type: json
+
+  url: https://example.com/api/list
+
+  # 查询参数。翻页参数不要写在这里，写到 pagination 里
+  params:
+    pageSize: 20
+
+  # 站点风控会看这两个头，能加就加
+  headers:
+    Referer: https://example.com/
+    Origin: https://example.com
+
+  # 列表在响应里的位置
+  #   json 模式用点号路径：data.items / result.list
+  #   html 模式用 CSS 选择器：ul.news-list > li
+  items: data.items
+
+  # 相对链接的补全基准，不填则从 url 推断
+  base_url: https://example.com
+
+  # 翻页。没有分页就整段删掉
+  pagination:
+    param: start       # 查询参数名；页号翻页就是 page
+    start: 0           # 第一页的值
+    step: 20           # 步长
+    pages: 3           # 最多翻几页（可被 --pages 覆盖）
+    # 路径式翻页（/list/page/2）改用这行，{page} 从 1 开始：
+    # url_template: https://example.com/list/page/{page}
+
+# 去重主键，填 fields 里的字段名。同一主键只会写入一次
+key: id
+
+# ---------------------------------------------------------------- 字段
+# 通用属性
+#   path        json 模式取值路径，支持 a.b[0].c 和 a.b[*].c
+#   sel / attr  html 模式选择器与取值方式（text / html / 任意属性名）
+#   type        str（默认）/ int / float / datetime / list
+#   format      datetime 的解析格式，默认会尝试几种常见格式
+#   sep         list 拼接分隔符，默认 " / "
+#   absolute    true 时把 //、/ 开头的值补成完整 URL
+#   default     取不到时的兜底值
+#   template    用其它字段拼出新值，可引用原始响应里的同名字段
+fields:
+  id:
+    path: iId
+  title:
+    path: sTitle
+  published_at:
+    path: sTime
+    type: datetime
+    format: "%Y-%m-%d %H:%M:%S"
+  tags:
+    path: "sTags[*].name"
+    type: list
+    sep: " | "
+  link:
+    template: "https://example.com/detail/{iId}"
+  cover:
+    path: sCover
+    absolute: true

@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 运行产物
+out/
+.state/
+.browser/
+.probe/
+
+# 本地工具数据（不随仓库分发）
+.workbuddy/
+
+# 打包产物
+build/
+dist/
+*.spec
+*.exe
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store

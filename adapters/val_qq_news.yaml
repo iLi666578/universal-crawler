@@ -1,0 +1,51 @@
+# 无畏契约（VALORANT）国服官网 · 官方公告
+#
+# 官网首页是纯 JS 渲染的空壳，直接抓 HTML 拿不到东西。
+# 真正的数据在内容接口里，从 js/common.js 找到的：
+#   https://apps.game.qq.com/cmc/cross?serviceId=329&source=val_gw&tagids=125139&...
+#
+# 这就是爬虫的第一条经验：先看 Network，再动浏览器。
+
+name: 无畏契约官网-官方公告
+
+source:
+  type: json
+  url: https://apps.game.qq.com/cmc/cross
+  params:
+    serviceId: 329
+    source: val_gw
+    tagids: 125139      # 官方公告；125282=活动，127020=安全
+    typeids: 1
+    limit: 20
+    withtop: "yes"
+  headers:
+    Referer: https://val.qq.com/news.html
+    Origin: https://val.qq.com
+  items: data.items
+  pagination:
+    param: start
+    start: 0
+    step: 20
+    pages: 3
+
+key: doc_id
+
+fields:
+  title:
+    path: sTitle
+  published_at:
+    path: sIdxTime
+    type: datetime
+  author:
+    path: sAuthor
+  tags:
+    path: "sTagInfoList[*].name"
+    type: list
+    sep: /
+  doc_id:
+    path: iDocID
+  link:
+    template: "https://val.qq.com/newsdetails.html?docid={iDocID}"
+  cover:
+    path: sIMG
+    absolute: true

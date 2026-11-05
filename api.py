@@ -1,0 +1,397 @@
+"""Web 服务：把 core 包成一个能点按钮的界面。
+
+    python api.py            # http://127.0.0.1:8000
+
+抓取是同步阻塞的，所以每次任务扔进线程跑，前端轮询进度。
+以后要上多用户，把 JOBS 换成 Redis + 队列即可，接口不用动。
+"""
+
+from __future__ import annotations
+
+import glob
+import os
+import threading
+import time
+import uuid
+from urllib.parse import urlparse
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse
+from pydantic import BaseModel, Field
+
+from core.adapter import Adapter
+from core.paths import ADAPTER_DIR, OUT_DIR, WEB_DIR, ensure_user_files
+from core.runner import run as run_crawl
+from core.session import (
+    clear_session,
+    cleanup_temp_profiles,
+    open_login,
+    profile_for_url,
+    sessions,
+    storage_report,
+)
+from core.storage import CsvSink
+from core.universal import crawl as crawl_url
+
+ensure_user_files()
+# 上次运行遗留的浏览器临时配置一个几十上百 MB，启动时先清掉
+try:
+    cleanup_temp_profiles()
+except Exception:
+    pass
+
+WEB_INDEX = os.path.join(WEB_DIR, "index.html")
+
+app = FastAPI(title="crawl", version="0.2.0")
+
+# 允许直接用 file:// 打开 index.html 调试，线上可以收紧
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+JOBS: dict[str, dict] = {}
+_LOCK = threading.Lock()
+
+
+class RunRequest(BaseModel):
+    adapter: str
+    pages: int | None = Field(default=None, ge=1, le=200)
+    append: bool = True
+    dedupe: bool = True
+
+
+class DiscoverRequest(BaseModel):
+    url: str
+    pages: int = Field(default=1, ge=1, le=20)
+    render: str = "auto"
+    visible: bool = False
+
+
+class LoginRequest(BaseModel):
+    url: str
+
+
+def _normalize_url(raw: str) -> str:
+    url = (raw or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="请填写网址")
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    return url
+
+
+def _describe(info: dict) -> str:
+    """把诊断结果拼成一句能直接展示的话。"""
+    head = f"{info.get('title', '抓取没有拿到内容')}。{info.get('message', '')}".strip()
+    hint = (info.get("hint") or "").strip()
+    return f"{head} {hint}".strip()
+
+
+def _adapter_path(name: str) -> str:
+    """只接受 adapters/ 下的文件名，挡掉路径穿越。"""
+    safe = os.path.basename(name)
+    if safe != name or not safe.endswith(".yaml"):
+        raise HTTPException(status_code=400, detail="非法的适配器名")
+    path = os.path.join(ADAPTER_DIR, safe)
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail=f"适配器不存在：{safe}")
+    return path
+
+
+def _worker(job_id: str, path: str, req: RunRequest) -> None:
+    job = JOBS[job_id]
+    job["status"] = "running"
+
+    def hook(payload: dict) -> None:
+        job["progress"] = payload
+
+    try:
+        result = run_crawl(
+            path,
+            pages=req.pages,
+            append=req.append,
+            use_dedupe=req.dedupe,
+            quiet=True,
+            on_progress=hook,
+            collect=True,
+        )
+        job["rows"] = result.pop("rows", [])
+        job["parsed_rows"] = result.pop("parsed_rows", [])
+        job["result"] = result
+
+        blocked = result.get("blocked")
+        if blocked and not result.get("written"):
+            # 明确被拦、或者接口取不到东西，就不能显示"完成"——
+            # 空白表格配上 100% 进度条是最误导人的状态
+            job["error"] = _describe(blocked)
+            job["status"] = "error"
+        else:
+            job["status"] = "done"
+    except PermissionError as exc:
+        job["error"] = (
+            f"文件被占用，写不进去：{exc.filename}。"
+            "关掉正在预览这个 CSV 的窗口，再点一次采集。"
+        )
+        job["status"] = "error"
+    except Exception as exc:
+        job["error"] = f"{type(exc).__name__}: {exc}"
+        job["status"] = "error"
+    finally:
+        job["finished_at"] = time.time()
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> HTMLResponse:
+    if not os.path.exists(WEB_INDEX):
+        raise HTTPException(status_code=500, detail="web/index.html 缺失")
+    with open(WEB_INDEX, encoding="utf-8") as fh:
+        return HTMLResponse(fh.read())
+
+
+@app.get("/api/health")
+def health() -> dict:
+    return {"ok": True, "version": app.version, "adapters": len(_scan_adapters())}
+
+
+def _scan_adapters() -> list[dict]:
+    items: list[dict] = []
+    for path in sorted(glob.glob(os.path.join(ADAPTER_DIR, "*.yaml"))):
+        filename = os.path.basename(path)
+        if filename.startswith("_"):
+            continue
+        try:
+            adapter = Adapter.load(path)
+        except Exception as exc:
+            items.append({"file": filename, "name": filename, "error": str(exc)})
+            continue
+        pages = adapter.pagination.get("pages", 1)
+        items.append(
+            {
+                "file": filename,
+                "name": adapter.name,
+                "url": adapter.url,
+                "kind": adapter.kind,
+                "items": adapter.items_expr,
+                "fields": list(adapter.fields.keys()),
+                "pages": int(pages),
+                "per_page": adapter.params.get("limit") or adapter.params.get("num"),
+                "key": adapter.key_field,
+            }
+        )
+    return items
+
+
+@app.get("/api/adapters")
+def list_adapters() -> dict:
+    return {"adapters": _scan_adapters()}
+
+
+@app.post("/api/jobs")
+def create_job(req: RunRequest) -> dict:
+    path = _adapter_path(req.adapter)
+    job_id = uuid.uuid4().hex[:12]
+    with _LOCK:
+        JOBS[job_id] = {
+            "id": job_id,
+            "kind": "adapter",
+            "adapter": os.path.basename(path),
+            "status": "queued",
+            "progress": {},
+            "result": None,
+            "rows": [],
+            "error": None,
+            "started_at": time.time(),
+        }
+    threading.Thread(target=_worker, args=(job_id, path, req), daemon=True).start()
+    return {"job_id": job_id}
+
+
+def _universal_worker(job_id: str, req: DiscoverRequest) -> None:
+    """通用抓取：给个网址，自动识别列表，结果同样落成 CSV。"""
+    job = JOBS[job_id]
+    job["status"] = "running"
+
+    def hook(payload: dict) -> None:
+        job["progress"] = payload
+
+    try:
+        result = crawl_url(
+            req.url,
+            max_pages=req.pages,
+            render=req.render,
+            visible=req.visible,
+            on_progress=hook,
+        )
+
+        if not result.get("ok"):
+            job["error"] = result.get("reason") or "没能从页面上识别出列表"
+            job["status"] = "error"
+            return
+
+        rows = result["rows"]
+        columns = result["columns"]
+        host = urlparse(req.url).netloc.replace(":", "_") or "site"
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        out_path = os.path.join(OUT_DIR, f"{host}_{stamp}.csv")
+
+        if rows and columns:
+            sink = CsvSink(out_path, columns, append=False)
+            for row in rows:
+                sink.write(row)
+            sink.close()
+
+        job["rows"] = rows
+        job["result"] = {
+            "adapter": result["config"]["name"],
+            "url": req.url,
+            "method": result["method"],
+            "logged_in": result.get("logged_in", False),
+            "visible": req.visible,
+            "score": result["score"],
+            "items_selector": result["items_selector"],
+            "columns": columns,
+            "written": len(rows),
+            "requested_pages": result.get("requested_pages", 1),
+            "pages": result.get("pages", 1),
+            "stopped_reason": result.get("stopped_reason"),
+            "out": out_path if rows else None,
+            "elapsed": round(time.time() - job["started_at"], 2),
+        }
+        job["status"] = "done"
+    except Exception as exc:
+        job["error"] = f"{type(exc).__name__}: {exc}"
+        job["status"] = "error"
+    finally:
+        job["finished_at"] = time.time()
+
+
+@app.post("/api/session/login")
+def session_login(req: LoginRequest) -> dict:
+    """打开一个可见浏览器窗口，让用户自己登录。"""
+    url = _normalize_url(req.url)
+    return open_login(url)
+
+
+@app.get("/api/sessions")
+def list_sessions() -> dict:
+    return {"sessions": sessions()}
+
+
+@app.get("/api/session/check")
+def check_session(url: str) -> dict:
+    normalized = _normalize_url(url)
+    profile = profile_for_url(normalized)
+    return {"url": normalized, "logged_in": bool(profile)}
+
+
+@app.delete("/api/session/{name}")
+def remove_session(name: str) -> dict:
+    try:
+        return clear_session(name)
+    except Exception as exc:  # 删目录失败不该变成 500
+        return {"ok": False, "message": f"清理失败：{type(exc).__name__}: {exc}"}
+
+
+@app.get("/api/storage")
+def get_storage() -> dict:
+    return storage_report()
+
+
+@app.post("/api/storage/clean")
+def clean_storage() -> dict:
+    result = cleanup_temp_profiles()
+    result["report"] = storage_report()
+    return result
+
+
+@app.post("/api/discover")
+def create_discover_job(req: DiscoverRequest) -> dict:
+    url = _normalize_url(req.url)
+    req.url = url
+
+    job_id = uuid.uuid4().hex[:12]
+    with _LOCK:
+        JOBS[job_id] = {
+            "id": job_id,
+            "kind": "universal",
+            "adapter": urlparse(url).netloc,
+            "status": "queued",
+            "progress": {},
+            "result": None,
+            "rows": [],
+            "error": None,
+            "started_at": time.time(),
+        }
+    threading.Thread(target=_universal_worker, args=(job_id, req), daemon=True).start()
+    return {"job_id": job_id}
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: str) -> dict:
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {
+        "id": job["id"],
+        "kind": job.get("kind", "adapter"),
+        "status": job["status"],
+        "progress": job["progress"],
+        "result": job["result"],
+        "error": job["error"],
+        "row_count": len(job["rows"]),
+    }
+
+
+@app.get("/api/jobs/{job_id}/rows")
+def get_rows(job_id: str, offset: int = 0, limit: int = 500, scope: str = "new") -> dict:
+    """scope=new 只给本次新增的行（CSV 里真实写进去的内容）；
+    scope=run 给本次解析到的全部行，包含被判为重复的。
+
+    为什么需要后者：去重全部命中时，"新增 0 条"会让界面只剩表头，
+    看着像抓失败了。用户想看的其实是"我这次到底抓到了什么"。
+    """
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    rows = job["rows"] if scope != "run" else (job.get("parsed_rows") or job["rows"])
+    limit = max(1, min(limit, 2000))
+    columns = job["result"]["columns"] if job.get("result") else []
+    return {
+        "total": len(rows),
+        "offset": offset,
+        "columns": columns,
+        "rows": rows[offset : offset + limit],
+        "scope": "run" if scope == "run" else "new",
+    }
+
+
+@app.get("/api/jobs/{job_id}/csv")
+def download_csv(job_id: str) -> FileResponse:
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    result = job.get("result")
+    if not result:
+        raise HTTPException(status_code=409, detail="任务还没有产出")
+    if not result.get("written", 0):
+        # 文件里是历史数据，直接给用户会让他以为"这次抓到了这些"
+        raise HTTPException(
+            status_code=404,
+            detail="这次没有新增数据，CSV 没有写入任何行（之前抓的内容仍在 out/ 目录）",
+        )
+    if not result.get("out"):
+        raise HTTPException(status_code=404, detail="这次没有抓到数据，没有可下载的文件")
+    path = os.path.abspath(result["out"])
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="文件已被移动或删除")
+    return FileResponse(path, media_type="text/csv", filename=os.path.basename(path))
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="127.0.0.1", port=8000, log_level="warning")
