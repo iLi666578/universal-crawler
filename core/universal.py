@@ -22,6 +22,7 @@ from .blocked import diagnose as blocked_diagnose
 from .blocked import summarize as blocked_summarize
 from .discover import discover, next_page_url
 from .fetch import Fetcher, decode
+from .keyword import split_paragraphs
 from .session import find_browser, profile_dir, profile_for_url, user_agent
 
 RENDER_MIN_TEXT = 200
@@ -288,6 +289,8 @@ def crawl(
         added = 0
         for node in nodes:
             row = adapter.map_item(node)
+            # 关键词定位要用的段落文本，只留在内存里：不下发 columns、不进 CSV
+            row["_paragraphs"] = split_paragraphs(node)
             key = row.get(adapter.key_field) if adapter.key_field else None
             if key in (None, ""):
                 key = f"{tag}-{len(rows)}"

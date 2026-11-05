@@ -21,6 +21,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
 from core.adapter import Adapter
+from core.keyword import HIT_COLUMNS, annotate, parse_keywords, public_row
 from core.paths import ADAPTER_DIR, OUT_DIR, WEB_DIR, ensure_user_files
 from core.runner import run as run_crawl
 from core.session import (
@@ -347,25 +348,72 @@ def get_job(job_id: str) -> dict:
 
 
 @app.get("/api/jobs/{job_id}/rows")
-def get_rows(job_id: str, offset: int = 0, limit: int = 500, scope: str = "new") -> dict:
+def get_rows(
+    job_id: str,
+    offset: int = 0,
+    limit: int = 500,
+    scope: str = "new",
+    keyword: str = "",
+    mode: str = "any",
+    only_hits: int = 0,
+) -> dict:
     """scope=new 只给本次新增的行（CSV 里真实写进去的内容）；
     scope=run 给本次解析到的全部行，包含被判为重复的。
 
     为什么需要后者：去重全部命中时，"新增 0 条"会让界面只剩表头，
     看着像抓失败了。用户想看的其实是"我这次到底抓到了什么"。
+
+    keyword 只作用于这个查询，不触发重新抓取。抓到的行全量保留在 job 里，
+    换个词重新请求即可；CSV 也始终是抓取时的全量，不受关键词影响。
     """
     job = JOBS.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="任务不存在")
     rows = job["rows"] if scope != "run" else (job.get("parsed_rows") or job["rows"])
     limit = max(1, min(limit, 2000))
-    columns = job["result"]["columns"] if job.get("result") else []
-    return {
-        "total": len(rows),
+    base_columns = list(job["result"]["columns"]) if job.get("result") else []
+    parsed_total = len(rows)
+    words = parse_keywords(keyword)
+    label = "run" if scope == "run" else "new"
+
+    common = {
         "offset": offset,
-        "columns": columns,
-        "rows": rows[offset : offset + limit],
-        "scope": "run" if scope == "run" else "new",
+        "parsed_total": parsed_total,
+        "scope": label,
+    }
+
+    if not words:
+        return {
+            **common,
+            "total": parsed_total,
+            "hit_count": None,
+            "keyword": "",
+            "columns": base_columns,
+            "rows": [public_row(r) for r in rows[offset : offset + limit]],
+        }
+
+    if mode not in ("any", "all"):
+        mode = "any"
+
+    hits = 0
+    out: list[dict] = []
+    for row in rows:
+        info = annotate(row, words, mode)
+        if info:
+            hits += 1
+            merged = public_row(row)
+            merged.update(info)
+            out.append(merged)
+        elif not only_hits:
+            out.append(public_row(row))
+
+    return {
+        **common,
+        "total": len(out),
+        "hit_count": hits,
+        "keyword": " ".join(words),
+        "columns": base_columns + list(HIT_COLUMNS),
+        "rows": out[offset : offset + limit],
     }
 
 

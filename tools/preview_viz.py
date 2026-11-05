@@ -2,11 +2,12 @@
 
     python tools/preview_viz.py
 
-生成两个页面并用 Edge 无头截图：
-    chart.png   三种图表长什么样
+先跑纯 JS 数值断言（聚合、刻度、日期排序、负值处理），断言不过就直接失败、不生成截图。
+再用 Edge 无头截两张图肉眼确认：
+    chart.png   五种图表长什么样（含负值双向刻度）
     export.png  SVG 转 PNG 之后长什么样（验证中文字体、白底、清晰度）
 
-改了图表或导出逻辑，重跑一次就能肉眼确认。
+改了图表或导出逻辑，重跑一次就能同时确认「数算对了」和「图长对了」。
 """
 
 from __future__ import annotations
@@ -34,12 +35,20 @@ for (let i = 0; i < 96; i++) {
     '价格': String(50 + (i % 9) * 10)
   });
 }
-const byDay = prepare(aggregate(rows, '时间', { type: 'count' }), 'bar');
-const byTitle = prepare(aggregate(rows, '标题', { type: 'count' }), 'pie');
-const price = prepare(aggregate(rows, '时间', { type: 'sum', col: '价格' }), 'line');
+const COUNT = { type: 'count' };
+const SUM = { type: 'sum', col: '价格' };
+const byDay = prepare(aggregate(rows, '时间', COUNT), 'bar', COUNT).items;
+const byTitle = prepare(aggregate(rows, '标题', COUNT), 'pie', COUNT).items;
+const price = prepare(aggregate(rows, '时间', SUM), 'line', SUM).items;
 const many = prepare(aggregate(
-  Array.from({ length: 28 }, (_, i) => ({ '时间': '2026-11-' + String(1 + i).padStart(2, '0') })),
-  '时间', { type: 'count' }), 'line');
+  Array.from({ length: 40 }, (_, i) => ({
+    '时间': '2026-' + (i < 20 ? '10' : '11') + '-' + String(i < 20 ? i + 12 : i - 19).padStart(2, '0')
+  })), '时间', COUNT), 'line', COUNT).items;
+const negSample = [
+  { key: '站点 A', value: 30, sum: 30, n: 1 },
+  { key: '站点 B', value: -20, sum: -20, n: 1 },
+  { key: '站点 C', value: 10, sum: 10, n: 1 }
+];
 """
 
 CHART_PAGE = r"""
@@ -47,7 +56,8 @@ const parts = [
   ['柱状图 · 按天统计条数', svgBar(byDay)],
   ['折线图 · 按天汇总价格', svgLine(price)],
   ['扇形图 · 按标题占比', svgPie(byTitle, '条数')],
-  ['折线图 · 28 天（标签抽稀）', svgLine(many)],
+  ['折线图 · 40 天（不再截断，标签抽稀）', svgLine(many)],
+  ['柱状图 · 含负值的双向刻度', svgBar(negSample)],
 ];
 const css = 'body{margin:0;padding:24px;background:#F6F6F3;font-family:-apple-system,"Microsoft YaHei",sans-serif}'
   + '.box{background:#fff;border:1px solid #E5E3DB;border-radius:12px;padding:16px 18px;margin-bottom:16px}'
@@ -128,6 +138,95 @@ EXPORT_CSS = (
 )
 
 
+ASSERT = r"""
+let failures = 0;
+function ok(cond, name) {
+  if (cond) { console.log('  PASS  ' + name); }
+  else { console.error('  FAIL  ' + name); failures += 1; }
+}
+function near(a, b) { return Math.abs(a - b) < 1e-6; }
+const COUNT = { type: 'count' };
+const AVG = { type: 'avg', col: '价格' };
+
+/* 1. avg 模式下「其他」必须是加权总均值，不能把各组的平均值相加 */
+const avgRows = [];
+for (let i = 0; i < 15; i++) avgRows.push({ '来源': 'S' + i, '价格': String(50 + i * 10) });
+const avgAll = aggregate(avgRows, '来源', AVG);
+const avgOut = prepare(avgAll, 'bar', AVG);
+const other = avgOut.items.filter((d) => d.key === '其他')[0];
+ok(!!other, 'avg：超出 12 类时生成「其他」');
+const tail = avgAll.slice().sort((a, b) => b.value - a.value).slice(12);
+const expected = tail.reduce((s, d) => s + d.sum, 0) / tail.reduce((s, d) => s + d.n, 0);
+const wrong = tail.reduce((s, d) => s + d.value, 0);
+ok(near(other.value, expected), 'avg：「其他」= 总和/总数 ' + expected + '，不是平均值相加 ' + wrong);
+ok(other.value < 200, 'avg：「其他」落在原有量级内');
+
+/* 2. 分组键不再截断长文本 */
+const longA = '《无畏契约》不停机更新公告：2026 年 11 月版本说明（一）';
+const longB = '《无畏契约》不停机更新公告：2026 年 11 月版本说明（二）';
+const longOut = aggregate([{ t: longA }, { t: longB }], 't', COUNT);
+ok(longOut.length === 2 && longOut.every((d) => d.value === 1), '前 18 字相同的两条长标题各计 1 条');
+
+/* 3. 负值：双向刻度、零基线、图形不出界 */
+const neg = [
+  { key: 'A', value: 30, sum: 30, n: 1 },
+  { key: 'B', value: -20, sum: -20, n: 1 },
+  { key: 'C', value: 10, sum: 10, n: 1 }
+];
+const ns = scaleFor(-20, 30);
+ok(ns.bottom < 0 && ns.top > 0 && ns.step > 0, 'scaleFor 在有负值时生成双向刻度');
+const pos = scaleFor(0, 83);
+ok(pos.bottom === 0 && pos.top >= 83, 'scaleFor 对全正值仍从 0 起');
+const barSvg = svgBar(neg);
+const re = /<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"/g;
+let m, rects = [];
+while ((m = re.exec(barSvg)) !== null) rects.push(m);
+ok(rects.length === 3, '负值柱状图画出了 3 根柱子');
+ok(rects.every((r) => Number(r[2]) >= 0 && Number(r[2]) + Number(r[4]) <= 350), '柱子坐标与高度都在画布内');
+ok(barSvg.indexOf('stroke="#B4B2A9"') >= 0, '负值柱状图画出了零基线');
+const lineSvg = svgLine(neg);
+const cyRe = /cy="([\d.]+)"/g;
+let cm, cys = [];
+while ((cm = cyRe.exec(lineSvg)) !== null) cys.push(Number(cm[1]));
+ok(cys.length === 3 && cys.every((v) => v >= 28 && v <= 266), '折线数据点都落在绘图区内');
+ok(lineSvg.indexOf('stroke="#B4B2A9"') >= 0, '负值折线图也画出零基线');
+
+/* 4. 日期：不截断、排序稳定、混入空值不破坏时间轴 */
+const days = [];
+for (let i = 0; i < 40; i++) {
+  const month = i < 20 ? '10' : '11';
+  const day = i < 20 ? i + 12 : i - 19;
+  days.push({ '时间': '2026-' + month + '-' + String(day).padStart(2, '0') });
+}
+days.push({ '时间': '' });
+const dayAll = aggregate(days, '时间', COUNT);
+const dayOut = prepare(dayAll, 'line', COUNT);
+ok(dayOut.items.length === 40, '40 天全部保留，不再静默截断到 24 天');
+ok(dayOut.items[0].key === '2026-10-12' && dayOut.items[39].key === '2026-11-20', '日期按时间升序');
+ok(dayOut.notes.join(' ').indexOf('缺少有效日期') >= 0, '被排除的空日期有明确说明');
+const pieOut = prepare(dayAll, 'pie', COUNT);
+ok(pieOut.items.length <= 11, '饼图遇到时间维度也不会让图例溢出');
+const Y = String(new Date().getFullYear());
+const mixed = prepare(aggregate(
+  [{ '时间': Y + '-11-01 09:00' }, { '时间': '10-31 08:00' }], '时间', COUNT), 'line', COUNT);
+ok(mixed.items[0].key === Y + '-10-31' && mixed.items[1].key === Y + '-11-01',
+   '带年份 / 不带年份两种日期混排仍按时间升序');
+
+/* 5. 整数指标的刻度不出现被四舍五入的小数 */
+ok(scaleFor(0, 1, true).step >= 1, '整数指标的最小刻度不小于 1');
+ok(fmtAxis(0.25, 0.25) === '0.25' && fmtAxis(2.5, 0.5) === '2.5',
+   '小数刻度按精度显示，不把 0.25 写成 0.3');
+const onePerDay = svgLine(Array.from({ length: 40 }, () => ({ key: 'D', value: 1, sum: 1, n: 1 })));
+const axisRe = /fill="#9A9890">([^<]+)<\/text>/g;
+let am, axis = [];
+while ((am = axisRe.exec(onePerDay)) !== null) axis.push(am[1]);
+ok(axis.length > 0 && axis.every((s) => Number.isInteger(Number(s))), '每天 1 条时轴刻度全是整数');
+
+console.log(failures ? '\n数值断言有 ' + failures + ' 项没过' : '\n数值断言全部通过');
+if (failures) process.exitCode = 1;
+"""
+
+
 def shot(page: str, png: str, height: int) -> None:
     if not os.path.exists(BROWSER):
         print("没找到 Edge，跳过截图")
@@ -154,6 +253,15 @@ def main() -> int:
 
     os.makedirs(OUT_DIR, exist_ok=True)
 
+    # 纯函数数值断言：不依赖浏览器，改图表逻辑后能立刻发现算错数
+    assert_script = os.path.join(OUT_DIR, "assert.js")
+    with open(assert_script, "w", encoding="utf-8") as fh:
+        fh.write(PRELUDE + block + ASSERT)
+    print("数值断言…")
+    if subprocess.run(["node", assert_script], check=False).returncode != 0:
+        print("断言没过，不再生成截图")
+        return 1
+
     # 图表页：用 node 生成静态 HTML
     script = os.path.join(OUT_DIR, "chart.js")
     chart_page = os.path.join(OUT_DIR, "chart.html")
@@ -161,7 +269,7 @@ def main() -> int:
         fh.write(PRELUDE + block + SAMPLE + CHART_PAGE)
     subprocess.run(["node", script, chart_page], check=True)
     print("截图 chart…")
-    shot(chart_page, os.path.join(OUT_DIR, "chart.png"), 1960)
+    shot(chart_page, os.path.join(OUT_DIR, "chart.png"), 3000)
 
     # 导出页：直接在页面里跑转换，需要等 img.onload
     export_page = os.path.join(OUT_DIR, "export.html")

@@ -240,6 +240,24 @@
     .main{padding:20px}
     .table-wrap{max-height:none}
   }
+
+  /* 关键词命中 */
+  .keyword-bar{
+    display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap;
+    margin:14px 0 10px;padding:12px 14px;border:1px solid var(--border);
+    border-radius:12px;background:var(--surface);
+  }
+  .keyword-bar .field{gap:5px}
+  .keyword-bar .field.grow{min-width:240px}
+  .keyword-bar .field.grow input{font-family:inherit}
+  .keyword-bar .chart-select{padding-bottom:9px}
+  .keyword-bar .check{padding-bottom:9px}
+  .kw-note{margin:0 0 12px}
+  tbody tr.hit-row{background:#FFFBEF}
+  tbody tr.hit-row:hover{background:#FFF7DE}
+  td.snippet{max-width:420px;white-space:normal;line-height:1.55;color:var(--text)}
+  td.snippet mark{background:#FFE08A;color:#5A4300;padding:0 2px;border-radius:2px}
+  td.hit-link a{white-space:nowrap}
 </style>
 </head>
 <body>
@@ -364,6 +382,18 @@
             </div>
             <a class="btn ghost" id="uDownloadBtn" download>下载 CSV</a>
           </div>
+          <div class="keyword-bar">
+            <label class="field grow">
+              <span>关键词定位（空格分隔，只作用于当前结果，不重新抓取）</span>
+              <input id="kwInput" type="text" placeholder="例如：新英雄 皮肤" autocomplete="off" spellcheck="false">
+            </label>
+            <label class="chart-select">匹配<select id="kwMode">
+              <option value="any">任一命中</option>
+              <option value="all">全部包含</option>
+            </select></label>
+            <label class="check"><input id="kwOnly" type="checkbox"><span>只看命中</span></label>
+          </div>
+          <div class="notice hidden" id="kwNotice"></div>
           <div class="table-wrap">
             <table>
               <thead><tr id="uTheadRow"></tr></thead>
@@ -451,7 +481,8 @@
   const API = location.protocol === 'file:' ? 'http://127.0.0.1:8000' : '';
 
   const $ = (id) => document.getElementById(id);
-  const state = { adapters: [], current: null, mode: null, jobId: null, timer: null, viz: { universal: null, adapter: null }, chartType: null, logPage: 0, uLogPage: 0 };
+  const state = { adapters: [], current: null, mode: null, jobId: null, timer: null, viz: { universal: null, adapter: null }, chartType: null, logPage: 0, uLogPage: 0, uJobId: null, uResult: null, kwTimer: null };
+  const HIT_COLS = ['命中片段', '命中位置', '命中次数', '原文'];
 
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => (
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
@@ -460,7 +491,50 @@
 
   /* ---------------- 表格 ---------------- */
 
-  function renderTable(thead, tbody, columns, rows, emptyHint) {
+  /* 与后端 core/keyword.py 的 fold() 一致，命中位置才能映射回原文本 */
+  function foldText(s) {
+    return String(s)
+      .replace(/[\uFF01-\uFF5E]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+      .toLowerCase();
+  }
+
+  function highlightInto(td, text, words) {
+    const folded = foldText(text);
+    const spans = [];
+    (words || []).forEach((w) => {
+      const fw = foldText(w);
+      if (!fw) return;
+      let from = 0;
+      while (true) {
+        const pos = folded.indexOf(fw, from);
+        if (pos < 0) break;
+        spans.push([pos, pos + fw.length]);
+        from = pos + fw.length;
+      }
+    });
+    if (!spans.length) { td.textContent = text; td.title = text; return; }
+
+    spans.sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    spans.forEach((m) => {
+      const last = merged[merged.length - 1];
+      if (last && m[0] <= last[1]) last[1] = Math.max(last[1], m[1]);
+      else merged.push([m[0], m[1]]);
+    });
+
+    let cur = 0;
+    merged.forEach((pair) => {
+      if (pair[0] > cur) td.appendChild(document.createTextNode(text.slice(cur, pair[0])));
+      const mk = document.createElement('mark');
+      mk.textContent = text.slice(pair[0], pair[1]);
+      td.appendChild(mk);
+      cur = pair[1];
+    });
+    if (cur < text.length) td.appendChild(document.createTextNode(text.slice(cur)));
+    td.title = text;
+  }
+
+  function renderTable(thead, tbody, columns, rows, emptyHint, ctx) {
     thead.innerHTML = '';
     tbody.innerHTML = '';
 
@@ -471,8 +545,10 @@
     });
 
     const frag = document.createDocumentFragment();
+    const words = (ctx && ctx.words) || [];
     rows.forEach((row) => {
       const tr = document.createElement('tr');
+      if (row['命中片段'] !== undefined) tr.className = 'hit-row';
       columns.forEach((c) => {
         const td = document.createElement('td');
         const v = row[c];
@@ -481,6 +557,9 @@
         } else if (typeof v === 'number') {
           td.className = 'num';
           td.textContent = v;
+        } else if (c === '命中片段') {
+          td.className = 'snippet';
+          highlightInto(td, String(v), words);
         } else {
           td.className = 'cell';
           const text = String(v);
@@ -489,9 +568,10 @@
             a.href = text;
             a.target = '_blank';
             a.rel = 'noopener';
-            a.textContent = text;
+            a.textContent = c === '原文' ? '打开原文 ↗' : text;
             a.title = text;
             td.appendChild(a);
+            if (c === '原文') td.classList.add('hit-link');
           } else {
             td.textContent = text;
             td.title = text;
@@ -671,6 +751,8 @@
     show($('uProgressBox'), true);
     $('uLog').innerHTML = '';
     state.uLogPage = 0;
+    state.uJobId = null;
+    state.uResult = null;
     $('uLabel').textContent = '正在打开页面…';
     $('uFill').className = 'bar-fill indeterminate';
     $('uPct').textContent = '';
@@ -738,13 +820,38 @@
     }
   }
 
+  function keywordQuery() {
+    const kw = $('kwInput').value.trim();
+    if (!kw) return '';
+    return '&keyword=' + encodeURIComponent(kw)
+      + '&mode=' + encodeURIComponent($('kwMode').value)
+      + '&only_hits=' + ($('kwOnly').checked ? '1' : '0');
+  }
+
+  function refreshKeyword() {
+    if (!state.uJobId || !state.uResult) return;
+    renderTableFromJob(state.uJobId, [], [], state.uResult);
+  }
+
   async function renderTableFromJob(jobId, columns, rows, result) {
-    const res = await fetch(API + '/api/jobs/' + jobId + '/rows?limit=2000');
+    state.uJobId = jobId;
+    state.uResult = result;
+    const res = await fetch(API + '/api/jobs/' + jobId + '/rows?limit=2000' + keywordQuery());
     const data = await res.json();
     const cols = data.columns || columns;
     const list = data.rows || rows;
+    const kw = data.keyword || '';
+    const words = kw ? kw.split(' ') : [];
+    const only = $('kwOnly').checked;
+    const parsed = data.parsed_total ?? data.total ?? 0;
+    const hits = data.hit_count || 0;
 
-    renderTable($('uTheadRow'), $('uTbody'), cols, list, '这次没有识别出任何条目');
+    let emptyHint = '这次没有识别出任何条目';
+    if (kw && hits === 0) {
+      emptyHint = '抓到 ' + parsed + ' 条，没有一条命中「' + kw + '」'
+        + (only ? '；「只看命中」开着，关掉可以看到全部数据' : '，换个词或放宽匹配条件试试');
+    }
+    renderTable($('uTheadRow'), $('uTbody'), cols, list, emptyHint, { words: words });
     setVizData('universal', cols, list);
 
     const method = result.visible
@@ -754,10 +861,34 @@
     const pagesInfo = (result.requested_pages || 1) > 1
       ? ' · ' + (result.pages || 1) + '/' + result.requested_pages + ' 页'
       : '';
-    $('uResultMeta').textContent =
-      (data.total || 0) + ' 条 · ' + method + login + pagesInfo + ' · 耗时 ' + (result.elapsed ?? 0) + 's';
+    const tail = method + login + pagesInfo + ' · 耗时 ' + (result.elapsed ?? 0) + 's';
+    if (kw) {
+      const pct = parsed ? (hits / parsed * 100).toFixed(1) : '0.0';
+      $('uResultMeta').textContent =
+        '抓到 ' + parsed + ' 条，其中 ' + hits + ' 条命中「' + kw + '」（' + pct + '%） · ' + tail;
+    } else {
+      $('uResultMeta').textContent = (data.total || 0) + ' 条 · ' + tail;
+    }
+
+    if (kw) {
+      let note = '命中行已标黄，点「打开原文」会跳到原网页并尽量定位到那句话。'
+        + '关键词只筛选当前视图，不重新抓取；下载 CSV 仍是本次抓取的全量数据。';
+      if (hits === 0) {
+        note = '没有一条命中。' + (only ? '「只看命中」开着，所以表格是空的；' : '表格里仍是全部数据；')
+          + '换个词或把匹配改成「任一命中」试试。';
+      } else if (only) {
+        note = '当前只看命中行，共 ' + hits + ' 条。'
+          + '关掉「只看命中」可以对照全量数据；下载 CSV 仍是全量。';
+      }
+      $('kwNotice').textContent = note;
+      $('kwNotice').classList.toggle('warn', hits === 0);
+      show($('kwNotice'), true);
+    } else {
+      show($('kwNotice'), false);
+    }
+
     $('uDownloadBtn').dataset.href = API + '/api/jobs/' + jobId + '/csv';
-    setDownload($('uDownloadBtn'), (data.total || 0) > 0, '这次没有抓到数据，没有可下载的文件');
+    setDownload($('uDownloadBtn'), parsed > 0, '这次没有抓到数据，没有可下载的文件');
     show($('uResultBox'), true);
 
     const requested = result.requested_pages || 1;
@@ -1021,6 +1152,14 @@
     return Number.isInteger(n) ? String(n) : n.toFixed(1);
   }
 
+  /* 轴刻度可能是 0.25、2.5 这种数，不能沿用数值标签的一位小数，
+     否则 0.25 会显示成 0.3，看起来像刻度没对齐 */
+  function fmtAxis(v, step) {
+    if (Number.isInteger(v)) return fmt(v);
+    const digits = step < 0.01 ? 4 : step < 0.1 ? 3 : 2;
+    return v.toFixed(digits).replace(/\.?0+$/, '');
+  }
+
   function toNumber(v) {
     if (v === null || v === undefined || v === '') return null;
     if (typeof v === 'number') return v;
@@ -1058,8 +1197,12 @@
       return m[1] + '-' + String(m[2]).padStart(2, '0') + '-' + String(m[3]).padStart(2, '0');
     }
     m = text.match(/^(\d{1,2})[-/](\d{1,2})[\sT]/);
-    if (m) return String(m[1]).padStart(2, '0') + '-' + String(m[2]).padStart(2, '0');
-    return trunc(text, 18);
+    if (m) {
+      return new Date().getFullYear() + '-' + String(m[1]).padStart(2, '0') + '-' + String(m[2]).padStart(2, '0');
+    }
+    /* 分组必须用完整值。以前在这里 trunc 到 18 字，两条长标题会被静默合并成一类。
+       显示层的 axisLabels / 饼图图例本来就会截断标签，不需要在聚合阶段动手。 */
+    return text;
   }
 
   function aggregate(rows, dim, metric) {
@@ -1086,25 +1229,47 @@
     return list;
   }
 
-  const isDateKey = (k) => /^\d{2,4}-\d{1,2}(-\d{1,2})?$/.test(k);
+  const isDateKey = (k) => /^\d{4}-\d{2}-\d{2}$/.test(k);
 
-  function prepare(list, type) {
-    if (!list.length) return list;
-    const dated = list.every((d) => isDateKey(d.key));
+  /* 返回 { items, notes }：凡是被排除 / 合并的数据都写进 notes，
+     不再让图表静默丢数据。时间维度保留全部日期点（标签本来就抽稀），
+     饼图一律走分类裁剪，否则几十个扇区会把图例顶出画布。 */
+  function prepare(list, type, metric) {
+    const notes = [];
+    if (!list.length) return { items: [], notes: notes };
 
-    if (dated) {
-      list.sort((a, b) => a.key.localeCompare(b.key));
-      return list.slice(-24);
+    const dated = list.filter((d) => isDateKey(d.key));
+    const loose = list.filter((d) => !isDateKey(d.key));
+    const timeDim = type !== 'pie' && dated.length >= 2 && dated.length / list.length >= 0.8;
+
+    if (timeDim) {
+      dated.sort((a, b) => a.key.localeCompare(b.key));
+      if (loose.length) {
+        const skipped = loose.reduce((s, d) => s + d.n, 0);
+        notes.push('另有 ' + skipped + ' 条缺少有效日期，未计入趋势');
+      }
+      if (dated.length > 30) notes.push('共 ' + dated.length + ' 天，横轴标签已抽稀');
+      return { items: dated, notes: notes };
     }
 
     list.sort((a, b) => b.value - a.value);
     const cap = type === 'pie' ? 10 : 12;
-    if (list.length <= cap) return list;
+    if (list.length <= cap) return { items: list, notes: notes };
 
     const head = list.slice(0, cap);
-    const rest = list.slice(cap).reduce((s, d) => s + d.value, 0);
-    if (rest > 0) head.push({ key: '其他', value: rest });
-    return head;
+    const tail = list.slice(cap);
+    const restSum = tail.reduce((s, d) => s + d.sum, 0);
+    const restN = tail.reduce((s, d) => s + d.n, 0);
+    /* count / sum 直接相加；avg 必须重新用「总和 ÷ 总条数」，
+       否则「其他」会显示成若干个平均值加起来，是个没有意义的数。 */
+    const rest = metric && metric.type === 'avg'
+      ? (restN ? restSum / restN : 0)
+      : tail.reduce((s, d) => s + d.value, 0);
+    if (rest !== 0) {
+      head.push({ key: '其他', value: rest, sum: restSum, n: restN, merged: tail.length });
+    }
+    notes.push('其余 ' + tail.length + ' 类合并为「其他」');
+    return { items: head, notes: notes };
   }
 
   function arcPath(cx, cy, r0, r1, a0, a1) {
@@ -1122,15 +1287,25 @@
     return key;
   }
 
-  /* 把最大值凑成整齐的刻度，避免纵轴出现 8.3、5.5 这种数 */
-  function scaleFor(max, targetTicks = 4) {
-    if (!isFinite(max) || max <= 0) return { top: 1, step: 1 };
-    const rough = max / targetTicks;
+  /* 把上下界凑成整齐刻度，避免纵轴出现 8.3、5.5 这种数。
+     有负值时以 0 为基线做双向刻度，不再假设所有指标都 >= 0。 */
+  function scaleFor(lo, hi, integer) {
+    lo = Math.min(isFinite(lo) ? lo : 0, 0);
+    hi = Math.max(isFinite(hi) ? hi : 0, 0);
+    const span = hi - lo;
+    if (span <= 0) return { bottom: -1, top: 1, step: 1 };
+    const rough = span / 4;
     const exp = Math.pow(10, Math.floor(Math.log10(rough)));
     const f = rough / exp;
     const nice = f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10;
-    const step = nice * exp;
-    return { top: Math.ceil(max / step) * step, step: step };
+    let step = nice * exp;
+    /* 条数这类整数指标，刻度不该出现 0.25 条 */
+    if (integer && step < 1) step = 1;
+    const bottom = Math.floor(lo / step) * step;
+    let top = Math.ceil(hi / step) * step;
+    /* 最大值刚好压在刻度线上时补一格，否则折线/柱顶会贴着画布上沿 */
+    if (top <= hi) top += step;
+    return { bottom: bottom, top: top, step: step };
   }
 
   function axisLabels(data, pad, ih, xs, rotate) {
@@ -1154,28 +1329,36 @@
     const W = 880, H = 350;
     const pad = { t: 28, r: 24, b: 84, l: 58 };
     const iw = W - pad.l - pad.r, ih = H - pad.t - pad.b;
-    const max = Math.max(...data.map((d) => d.value), 1);
-    const scale = scaleFor(max);
+    const vals = data.map((d) => d.value);
+    const integer = vals.every((v) => Number.isInteger(v));
+    const scale = scaleFor(Math.min(...vals, 0), Math.max(...vals, 1), integer);
+    const span = scale.top - scale.bottom || 1;
+    const py = (v) => pad.t + ih - (ih * (v - scale.bottom)) / span;
+    const zeroY = py(0);
     const step = iw / data.length;
     const bw = Math.min(step * 0.6, 56);
     const rotate = data.length > 7;
 
     let out = '<svg class="chart-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img">';
-    const ticks = Math.round(scale.top / scale.step);
+    const ticks = Math.round((scale.top - scale.bottom) / scale.step);
     for (let i = 0; i <= ticks; i++) {
-      const y = pad.t + ih - (ih * i * scale.step) / scale.top;
-      out += '<line x1="' + pad.l + '" y1="' + y + '" x2="' + (W - pad.r) + '" y2="' + y + '" stroke="#EDEBE4" stroke-width="1"/>';
-      out += '<text x="' + (pad.l - 10) + '" y="' + (y + 4) + '" text-anchor="end" font-size="11" fill="#9A9890">' + fmt(i * scale.step) + '</text>';
+      const v = scale.bottom + i * scale.step;
+      const y = py(v);
+      const zero = Math.abs(v) < scale.step / 1000;
+      out += '<line x1="' + pad.l + '" y1="' + y + '" x2="' + (W - pad.r) + '" y2="' + y + '" stroke="' + (zero ? '#B4B2A9' : '#EDEBE4') + '" stroke-width="1"/>';
+      out += '<text x="' + (pad.l - 10) + '" y="' + (y + 4) + '" text-anchor="end" font-size="11" fill="#9A9890">' + fmtAxis(v, scale.step) + '</text>';
     }
 
     data.forEach((d, i) => {
-      const h = Math.max(2, (ih * d.value) / scale.top);
+      const edge = py(d.value);
+      const top = Math.min(zeroY, edge);
+      const h = Math.max(2, Math.abs(edge - zeroY));
       const x = pad.l + step * i + (step - bw) / 2;
-      const y = pad.t + ih - h;
-      out += '<rect x="' + x + '" y="' + y + '" width="' + bw + '" height="' + h + '" rx="4" fill="' + PALETTE[i % PALETTE.length] + '">';
+      out += '<rect x="' + x + '" y="' + top + '" width="' + bw + '" height="' + h + '" rx="4" fill="' + PALETTE[i % PALETTE.length] + '">';
       out += '<title>' + esc(d.key) + '：' + fmt(d.value) + '</title></rect>';
       if (data.length <= 12) {
-        out += '<text x="' + (x + bw / 2) + '" y="' + (y - 7) + '" text-anchor="middle" font-size="11" fill="#6E6C64">' + fmt(d.value) + '</text>';
+        const ly = d.value < 0 ? top + h + 13 : top - 7;
+        out += '<text x="' + (x + bw / 2) + '" y="' + ly + '" text-anchor="middle" font-size="11" fill="#6E6C64">' + fmt(d.value) + '</text>';
       }
     });
 
@@ -1187,24 +1370,29 @@
     const W = 880, H = 350;
     const pad = { t: 28, r: 24, b: 84, l: 58 };
     const iw = W - pad.l - pad.r, ih = H - pad.t - pad.b;
-    const max = Math.max(...data.map((d) => d.value), 1);
-    const scale = scaleFor(max);
+    const vals = data.map((d) => d.value);
+    const integer = vals.every((v) => Number.isInteger(v));
+    const scale = scaleFor(Math.min(...vals, 0), Math.max(...vals, 1), integer);
+    const span = scale.top - scale.bottom || 1;
     const step = data.length > 1 ? iw / (data.length - 1) : iw;
     const rotate = data.length > 8;
 
     const px = (i) => pad.l + step * i;
-    const py = (v) => pad.t + ih - (ih * v) / scale.top;
+    const py = (v) => pad.t + ih - (ih * (v - scale.bottom)) / span;
+    const zeroY = py(0);
 
     let out = '<svg class="chart-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img">';
-    const ticks = Math.round(scale.top / scale.step);
+    const ticks = Math.round((scale.top - scale.bottom) / scale.step);
     for (let i = 0; i <= ticks; i++) {
-      const y = pad.t + ih - (ih * i * scale.step) / scale.top;
-      out += '<line x1="' + pad.l + '" y1="' + y + '" x2="' + (W - pad.r) + '" y2="' + y + '" stroke="#EDEBE4" stroke-width="1"/>';
-      out += '<text x="' + (pad.l - 10) + '" y="' + (y + 4) + '" text-anchor="end" font-size="11" fill="#9A9890">' + fmt(i * scale.step) + '</text>';
+      const v = scale.bottom + i * scale.step;
+      const y = py(v);
+      const zero = Math.abs(v) < scale.step / 1000;
+      out += '<line x1="' + pad.l + '" y1="' + y + '" x2="' + (W - pad.r) + '" y2="' + y + '" stroke="' + (zero ? '#B4B2A9' : '#EDEBE4') + '" stroke-width="1"/>';
+      out += '<text x="' + (pad.l - 10) + '" y="' + (y + 4) + '" text-anchor="end" font-size="11" fill="#9A9890">' + fmtAxis(v, scale.step) + '</text>';
     }
 
     const points = data.map((d, i) => px(i) + ',' + py(d.value)).join(' ');
-    const area = pad.l + ',' + (pad.t + ih) + ' ' + points + ' ' + px(data.length - 1) + ',' + (pad.t + ih);
+    const area = px(0) + ',' + zeroY + ' ' + points + ' ' + px(data.length - 1) + ',' + zeroY;
     out += '<polygon points="' + area + '" fill="#0F6E56" opacity="0.08"/>';
     out += '<polyline points="' + points + '" fill="none" stroke="#0F6E56" stroke-width="2" stroke-linejoin="round"/>';
 
@@ -1270,12 +1458,14 @@
     const dimSel = $(el.dim), metSel = $(el.metric);
     if (!data) { dimSel.innerHTML = ''; metSel.innerHTML = ''; return; }
 
-    const dims = data.columns.filter((c) => !isUrlColumn(data.rows, c));
+    /* 命中列是检索产物，不该混进图表维度（片段文本会把分组打成一片） */
+    const usable = (c) => !HIT_COLS.includes(c) && !isUrlColumn(data.rows, c);
+    const dims = data.columns.filter(usable);
     dimSel.innerHTML = dims.map((c) => '<option>' + esc(c) + '</option>').join('');
     const preferred = dims.find((c) => /时间|日期|date|time/i.test(c)) || dims[0];
     if (preferred) dimSel.value = preferred;
 
-    const nums = data.columns.filter((c) => !isUrlColumn(data.rows, c) && isNumericColumn(data.rows, c));
+    const nums = data.columns.filter((c) => usable(c) && isNumericColumn(data.rows, c));
     let opts = '<option value="__count">计数（条数）</option>';
     nums.forEach((c) => {
       opts += '<option value="sum:' + esc(c) + '">求和 · ' + esc(c) + '</option>';
@@ -1304,26 +1494,42 @@
       ? { type: 'count' }
       : { type: raw.split(':')[0], col: raw.slice(raw.indexOf(':') + 1) };
 
-    const list = prepare(aggregate(data.rows, dim, metric), state.chartType);
     const canvas = $(el.canvas);
     const box = $(el.box);
+    const setExport = (on) => box.querySelectorAll('[data-export]').forEach((b) => { b.disabled = !on; });
+    const aggregated = aggregate(data.rows, dim, metric);
 
-    if (!list.length) {
-      canvas.innerHTML = '<div class="chart-empty">这一列没有可统计的数据，换个维度试试</div>';
+    /* 占比图遇到负值会画出倒转的扇区，直接说明原因，别给一张看着像对的错图 */
+    if (state.chartType === 'pie' && aggregated.some((d) => d.value < 0)) {
+      canvas.innerHTML = '<div class="chart-empty">这一列有负值，占比图不适用，请改用柱状图或折线图</div>';
+      setExport(false);
       show(box, true);
       return;
     }
 
+    const result = prepare(aggregated, state.chartType, metric);
+    const list = result.items;
+
+    if (!list.length) {
+      canvas.innerHTML = '<div class="chart-empty">这一列没有可统计的数据，换个维度试试</div>';
+      setExport(false);
+      show(box, true);
+      return;
+    }
+    setExport(true);
+
     const label = metric.type === 'count' ? '条数' : (metric.type === 'avg' ? '平均 ' : '合计 ') + metric.col;
     const unit = dim + ' / ' + label;
+    const note = state.chartType !== 'pie'
+      ? '<div class="chart-legend-note" style="font-size:11.5px;color:#9A9890;margin-top:4px">' + esc(unit) + '</div>'
+      : '';
+    const notes = result.notes.length
+      ? '<div class="chart-notes" style="font-size:11.5px;color:#BA7517;margin-top:2px">' + esc(result.notes.join(' · ')) + '</div>'
+      : '';
     canvas.innerHTML =
-      state.chartType === 'bar' ? svgBar(list)
+      (state.chartType === 'bar' ? svgBar(list)
         : state.chartType === 'line' ? svgLine(list)
-          : svgPie(list, label);
-
-    if (state.chartType !== 'pie') {
-      canvas.insertAdjacentHTML('beforeend', '<div class="chart-legend-note" style="font-size:11.5px;color:#9A9890;margin-top:4px">' + esc(unit) + '</div>');
-    }
+          : svgPie(list, label)) + note + notes;
     show(box, true);
   }
 
@@ -1471,6 +1677,12 @@
 
   $('quickCard').onclick = openUniversal;
   $('uRunBtn').onclick = startUniversal;
+  $('kwInput').addEventListener('input', () => {
+    clearTimeout(state.kwTimer);
+    state.kwTimer = setTimeout(refreshKeyword, 350);
+  });
+  $('kwMode').onchange = refreshKeyword;
+  $('kwOnly').onchange = refreshKeyword;
   $('loginBtn').onclick = openLogin;
   $('cleanBtn').onclick = cleanStorage;
 
