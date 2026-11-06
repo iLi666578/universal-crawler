@@ -263,7 +263,9 @@ def main() -> int:
         names = [s["name"] for s in sets]
         check("按时间从老到新", names[0] == "t-basic", str(names[:3]))
         basic = next(s for s in sets if s["name"] == "t-basic")
-        check("文件数含清单", basic["files"] == 3, str(basic))
+        # index.json 是清单不是图：算大小，不计张数
+        check("张数不含清单文件", basic["files"] == 2, str(basic))
+        check("大小含清单文件", basic["bytes"] > 2 * 1024 * 1024, str(basic))
         check("总数等于各项之和", im.total_bytes() == sum(s["bytes"] for s in sets))
 
         before_total = im.total_bytes()

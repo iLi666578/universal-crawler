@@ -51,6 +51,9 @@ GLOBAL_MAX = 2 * 1024 * 1024 * 1024
 POOL = 4
 CHUNK = 64 * 1024
 
+# 目录里哪些文件算"一张图"。用来把 index.json 从张数里排掉。
+IMG_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".svg")
+
 IMAGE_HINTS = ("图片", "image", "img", "cover", "thumb", "poster", "pic", "photo")
 
 # SVG 不在名单里：它能内嵌脚本，存下来用户双击打开是实打实的风险，
@@ -459,11 +462,14 @@ def list_sets() -> list[dict]:
             for f in os.scandir(entry.path):
                 if not f.is_file():
                     continue
-                files += 1
                 try:
                     size += f.stat().st_size
                 except OSError:
                     pass
+                # index.json 是清单不是图：算进占用（确实占盘），但不计张数，
+                # 否则界面上"120 张"永远比用户看到的多一张。
+                if f.name.lower().endswith(IMG_EXTS):
+                    files += 1
         except OSError:
             continue
         try:

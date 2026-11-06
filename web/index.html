@@ -73,6 +73,73 @@
     padding:12px 20px;border-top:1px solid var(--border);display:flex;align-items:center;gap:8px;
     font-size:12px;color:var(--muted);
   }
+  .side-head .btn.link{margin-left:auto}
+
+  /* ---------- 缓存面板 ---------- */
+  /* 侧栏底部按钮弹出来的明细。fixed 定位贴在按钮上方，不挤压布局。 */
+  .cache-pop{
+    position:fixed;left:16px;bottom:54px;width:min(360px,calc(100vw - 32px));z-index:60;
+    background:var(--surface);border:1px solid var(--border-strong);border-radius:12px;
+    box-shadow:0 14px 36px rgba(30,30,27,.16),0 2px 6px rgba(30,30,27,.06);
+    overflow:hidden;font-size:13px;color:var(--text);
+  }
+  .cache-head{
+    display:flex;align-items:center;gap:8px;padding:11px 14px;border-bottom:1px solid var(--border);
+  }
+  .cache-head .ttl{font-weight:500}
+  .cache-head .sum{margin-left:auto;font-family:var(--mono);font-size:12px;color:var(--muted)}
+  .cache-x{
+    border:0;background:transparent;color:var(--faint);font-size:17px;line-height:1;cursor:pointer;
+    padding:0 0 3px 2px;margin-left:4px;
+  }
+  .cache-x:hover{color:var(--text)}
+  .cache-body{padding:6px;max-height:min(420px,60vh);overflow:auto}
+  /* 三列固定：名称自适应、数字右对齐、操作列定宽。
+     不然有按钮的行数字被推左，没按钮的行数字贴边，上下对不齐。 */
+  .cache-row{
+    display:grid;grid-template-columns:1fr 64px 46px;align-items:center;gap:10px;
+    padding:9px 8px;border-radius:8px;
+  }
+  .cache-row:hover{background:var(--bg)}
+  .cache-row .nm{min-width:0}
+  .cache-row .nm b{display:block;font-weight:500;font-size:13px}
+  .cache-row .nm span{display:block;font-size:11px;color:var(--faint);margin-top:2px}
+  .cache-row .sz{
+    font-family:var(--mono);font-size:12px;color:var(--muted);
+    text-align:right;white-space:nowrap;
+  }
+  .cache-row .op{text-align:right}
+  /* .btn.link 全局带 margin-left:auto，面板里必须归零，否则一行按钮全被推散 */
+  .cache-row .btn.link,.cache-item .btn.link{margin-left:0;font-size:12px;white-space:nowrap}
+  .cache-item{display:flex;align-items:center;gap:10px;padding:8px;border-radius:8px}
+  .cache-item:hover{background:var(--bg)}
+  .cache-item .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+  .cache-item .meta{font-family:var(--mono);font-size:11px;color:var(--faint);white-space:nowrap}
+  /* 图片任务行放不下：名称 + 张数 + 大小 + 时间 + 两个按钮，挤成一行会把
+     目录名截成 news.sina.com…，认不出是哪个任务。改成名称独占一行。 */
+  .cache-task{padding:8px;border-radius:8px}
+  .cache-task:hover{background:var(--bg)}
+  .cache-task .nm{
+    font-size:12px;margin-bottom:4px;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  }
+  .cache-task .line{display:flex;align-items:center;gap:12px}
+  .cache-task .meta{
+    flex:1;min-width:0;font-family:var(--mono);font-size:11px;color:var(--faint);
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  }
+  .cache-task .btn.link.danger,.cache-item .btn.link.danger{color:var(--danger)}
+  .btn.ghost.danger{color:var(--danger);border-color:#E8C9C9}
+  .btn.ghost.danger:hover{background:var(--danger-weak)}
+  .cache-sub{display:flex;align-items:center;gap:12px;padding:3px 8px 9px;border-bottom:1px solid var(--border);margin-bottom:4px}
+  .cache-sub .back{
+    border:0;background:transparent;color:var(--accent);cursor:pointer;font-size:12px;padding:0;
+  }
+  .cache-sub .ttl{font-size:12px;color:var(--muted)}
+  .cache-sub .sum{margin-left:auto;font-family:var(--mono);font-size:11px;color:var(--faint)}
+  .cache-empty{padding:20px 10px;text-align:center;color:var(--faint);font-size:12px}
+  .cache-tip{padding:6px 10px 4px;font-size:11px;color:var(--faint);line-height:1.65}
+  .cache-foot{padding:9px 14px 11px;border-top:1px solid var(--border)}
 
   /* ---------- 可视化工具栏 ---------- */
   .viz-toolbar{display:flex;gap:6px;padding:0 12px 16px}
@@ -329,9 +396,12 @@
     <div class="side-head">
       <span class="dot" id="healthDot"></span>
       <span id="healthText">连接中…</span>
-      <button class="btn link" id="cleanBtn" title="浏览器临时配置占用">清理缓存</button>
+      <button class="btn link" id="cleanBtn" title="点击查看缓存明细">清理缓存</button>
     </div>
   </aside>
+
+  <!-- 缓存明细：点侧栏底部按钮弹出，内容全部由 renderCache() 生成 -->
+  <div class="cache-pop hidden" id="cachePop"></div>
 
   <main class="main">
     <div class="wrap">
@@ -2250,50 +2320,251 @@
     };
   }
 
+  /* ---------------- 缓存面板 ---------------- */
+  /* 原来那个按钮点一下只清临时配置，可按钮上的数字却含图片，
+     清完数字几乎不变，看着像没生效。现在改成先看明细再决定删哪项。 */
+
+  const cacheUI = { view: 'main', data: null };
+
+  function fmtStamp(ts) {
+    if (!ts) return '';
+    const d = new Date(ts * 1000);
+    const pad = (n) => String(n).padStart(2, '0');
+    return (d.getMonth() + 1) + '/' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  function cacheHead(title, sum) {
+    return '<div class="cache-head"><span class="ttl">' + esc(title) + '</span>'
+      + (sum ? '<span class="sum">' + esc(sum) + '</span>' : '')
+      + '<button class="cache-x" data-act="close" title="关闭">×</button></div>';
+  }
+
+  function cacheRow(name, sub, bytes, action, label) {
+    return '<div class="cache-row">'
+      + '<div class="nm"><b>' + esc(name) + '</b><span>' + esc(sub) + '</span></div>'
+      + '<span class="sz">' + humanSize(bytes) + '</span>'
+      + '<span class="op">'
+      + (action ? '<button class="btn link" data-act="' + action + '">' + esc(label) + '</button>' : '')
+      + '</span>'
+      + '</div>';
+  }
+
+  function renderCacheMain() {
+    const d = cacheUI.data || {};
+    const s = d.s;
+    if (!s) {
+      return cacheHead('缓存占用', '') + '<div class="cache-empty">读不到缓存信息，接口没有响应</div>';
+    }
+    const sets = d.sets || [];
+    const sessions = d.sessions || [];
+    // out 里含图片。要显示 out 就得让四行加起来对得上总数，
+    // 否则用户会重演"清了没变化"的困惑。
+    const dataBytes = Math.max(0, (s.out || 0) - (s.images || 0)) + (s.state || 0);
+
+    let body = '<div class="cache-body">';
+    body += cacheRow('数据文件', 'CSV 与去重记录', dataBytes, '', '');
+    body += cacheRow('图片', sets.length ? sets.length + ' 个任务' : '还没有下载过',
+      s.images || 0, sets.length ? 'imgList' : '', '管理');
+    body += cacheRow('登录态', sessions.length ? sessions.length + ' 个站点' : '没有登录过',
+      s.browser || 0, sessions.length ? 'loginList' : '', '管理');
+    body += cacheRow('临时配置', (s.temp_dirs || 0) + ' 个目录', s.temp || 0,
+      s.temp ? 'cleanTemp' : '', '清理');
+    body += '<div class="cache-tip">数据文件不在这里删——那是你要的结果。图片按任务单独清，不会被顺手带走。</div>';
+    body += '</div>';
+
+    return cacheHead('缓存占用', humanSize(s.total)) + body;
+  }
+
+  function renderCacheImages() {
+    const sets = ((cacheUI.data || {}).sets || []).slice().sort((a, b) => b.mtime - a.mtime);
+    let body = '<div class="cache-body">';
+    if (!sets.length) {
+      body += '<div class="cache-empty">还没有下载过图片</div>';
+    } else {
+      sets.forEach((s) => {
+        body += '<div class="cache-task">'
+          + '<div class="nm" title="' + esc(s.name) + '">' + esc(s.name) + '</div>'
+          + '<div class="line">'
+          + '<span class="meta">' + s.files + ' 张 · ' + humanSize(s.bytes)
+          + (s.mtime ? ' · ' + fmtStamp(s.mtime) : '') + '</span>'
+          + '<button class="btn link" data-act="imgOpen" data-name="' + esc(s.name) + '">打开</button>'
+          + '<button class="btn link danger" data-act="imgDel" data-name="' + esc(s.name) + '">删除</button>'
+          + '</div></div>';
+      });
+    }
+    body += '</div>';
+
+    let foot = '';
+    if (sets.length) {
+      const total = sets.reduce((n, s) => n + s.bytes, 0);
+      foot = '<div class="cache-foot"><button class="btn ghost danger" data-act="imgClearAll">'
+        + '清空全部图片（' + humanSize(total) + '）</button></div>';
+    }
+
+    return cacheHead('图片', sets.length + ' 个任务')
+      + '<div class="cache-sub"><button class="back" data-act="back">← 返回</button>'
+      + '<span class="ttl">按时间从新到旧</span></div>'
+      + body + foot;
+  }
+
+  function renderCacheLogins() {
+    const list = (cacheUI.data || {}).sessions || [];
+    let body = '<div class="cache-body">';
+    if (!list.length) {
+      body += '<div class="cache-empty">没有已登录的站点</div>';
+    } else {
+      list.forEach((it) => {
+        body += '<div class="cache-item">'
+          + '<span class="nm">' + esc(it.host) + '</span>'
+          + '<span class="meta">' + (it.logged_in ? '已登录' : '无登录态') + '</span>'
+          + '<button class="btn link danger" data-act="loginDel" data-name="' + esc(it.host) + '">'
+          + (it.logged_in ? '退出' : '清除') + '</button>'
+          + '</div>';
+      });
+    }
+    body += '</div>';
+    return cacheHead('登录态', list.length + ' 个站点')
+      + '<div class="cache-sub"><button class="back" data-act="back">← 返回</button>'
+      + '<span class="ttl">退出后需要重新登录</span></div>'
+      + body;
+  }
+
+  function renderCache() {
+    const el = $('cachePop');
+    if (cacheUI.view === 'images') el.innerHTML = renderCacheImages();
+    else if (cacheUI.view === 'logins') el.innerHTML = renderCacheLogins();
+    else el.innerHTML = renderCacheMain();
+  }
+
+  async function reloadCache() {
+    try {
+      const [sr, ir, ur] = await Promise.all([
+        fetch(API + '/api/storage'),
+        fetch(API + '/api/images'),
+        fetch(API + '/api/sessions'),
+      ]);
+      const s = sr.ok ? await sr.json() : null;
+      if (s) $('cleanBtn').textContent = '缓存 ' + humanSize(s.total);
+      const im = ir.ok ? await ir.json() : { sets: [] };
+      const us = ur.ok ? await ur.json() : { sessions: [] };
+      cacheUI.data = { s: s, sets: im.sets || [], sessions: us.sessions || [] };
+    } catch (err) {
+      cacheUI.data = { s: null, sets: [], sessions: [] };
+    }
+    renderCache();
+  }
+
+  async function toggleCachePop() {
+    const pop = $('cachePop');
+    if (!pop.classList.contains('hidden')) { show(pop, false); return; }
+    cacheUI.view = 'main';
+    show(pop, true);
+    pop.innerHTML = cacheHead('缓存占用', '') + '<div class="cache-empty">读取中…</div>';
+    await reloadCache();
+  }
+
+  async function cacheAction(act, name, btn) {
+    if (act === 'close') { show($('cachePop'), false); return; }
+    if (act === 'back') { cacheUI.view = 'main'; renderCache(); return; }
+    if (act === 'imgList') { cacheUI.view = 'images'; renderCache(); return; }
+    if (act === 'loginList') { cacheUI.view = 'logins'; renderCache(); return; }
+
+    if (act === 'cleanTemp') {
+      btn.textContent = '清理中…';
+      btn.disabled = true;
+      try {
+        const res = await fetch(API + '/api/storage/clean', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ target: 'temp' }),
+        });
+        const data = await res.json();
+        toast(data.freed ? '清掉 ' + humanSize(data.freed) + ' 临时文件' : '没有可清理的临时文件');
+      } catch (err) { toast('清理失败'); }
+      await reloadCache();
+      return;
+    }
+
+    if (act === 'imgOpen') {
+      btn.textContent = '打开中…';
+      try {
+        const res = await fetch(API + '/api/images/open', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: name }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data.detail || '打开失败');
+        }
+        btn.textContent = '已打开';
+      } catch (err) {
+        btn.textContent = '打不开';
+        btn.title = err.message;
+      }
+      setTimeout(() => { btn.textContent = '打开'; }, 1800);
+      return;
+    }
+
+    if (act === 'imgDel') {
+      if (!confirm('删除这个任务的图片？\n\n' + name + '\n\n删了就找不回来，CSV 不受影响。')) return;
+      btn.textContent = '删除中…';
+      btn.disabled = true;
+      try {
+        await fetch(API + '/api/images/' + encodeURIComponent(name), { method: 'DELETE' });
+        toast('已删除 ' + name);
+      } catch (err) { toast('删除失败'); }
+      await reloadCache();
+      return;
+    }
+
+    if (act === 'imgClearAll') {
+      const sets = (cacheUI.data || {}).sets || [];
+      const total = sets.reduce((n, s) => n + s.bytes, 0);
+      if (!confirm('清空全部图片？\n\n' + sets.length + ' 个任务，共 ' + humanSize(total)
+        + '。\nCSV 不受影响，图片删了就找不回来。')) return;
+      btn.textContent = '清理中…';
+      btn.disabled = true;
+      try {
+        const res = await fetch(API + '/api/storage/clean', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ target: 'images' }),
+        });
+        const data = await res.json();
+        toast('已清掉 ' + humanSize(data.freed || 0));
+      } catch (err) { toast('清理失败'); }
+      await reloadCache();
+      return;
+    }
+
+    if (act === 'loginDel') {
+      const item = ((cacheUI.data || {}).sessions || []).find((x) => x.host === name);
+      const logged = !!(item && item.logged_in);
+      if (!confirm((logged ? '退出 ' : '清除 ') + name + '？\n\n'
+        + (logged ? '下次抓这个站要重新登录。' : '这个站点没有登录态，只是留下了配置目录。'))) return;
+      btn.textContent = logged ? '退出中…' : '清除中…';
+      btn.disabled = true;
+      try {
+        await fetch(API + '/api/session/' + encodeURIComponent(name), { method: 'DELETE' });
+        toast((logged ? '已退出 ' : '已清除 ') + name);
+      } catch (err) { toast('操作失败'); }
+      await reloadCache();
+      return;
+    }
+  }
+
   async function refreshStorage() {
     try {
       const res = await fetch(API + '/api/storage');
       if (!res.ok) return;
       const s = await res.json();
       $('cleanBtn').textContent = '缓存 ' + humanSize(s.total);
-      $('cleanBtn').title =
-        '抓取结果 ' + humanSize(s.out) +
-        (s.images ? '（其中图片 ' + humanSize(s.images) + '）' : '') +
-        '\n登录态 ' + humanSize(s.browser) +
-        '\n临时配置 ' + humanSize(s.temp) + '（' + s.temp_dirs + ' 个目录）' +
-        '\n\n点击清理临时配置；图片在结果区点「清理」单独删';
+      if (cacheUI.data) cacheUI.data.s = s;
+      // 面板开着就整体重拉一次。只换数字会让"图片 N 个任务"停在旧值，
+      // 比如从结果区删了一个目录，面板上还挂着它。
+      if (!$('cachePop').classList.contains('hidden')) await reloadCache();
     } catch (err) { /* 忽略 */ }
-  }
-
-  async function cleanStorage() {
-    $('cleanBtn').textContent = '清理中…';
-    let target = 'temp';
-    try {
-      // 图片是用户主动要的产物，不能被一次"清缓存"顺手带走。
-      // 只有在占得明显多的时候才问一句，平时就是清临时目录。
-      const info = await (await fetch(API + '/api/storage')).json();
-      if (info.images > 1024 * 1024 * 1024) {
-        const alsoImages = confirm(
-          '图片已经占了 ' + humanSize(info.images) + '。\n\n' +
-          '确定 = 连图片一起删\n取消 = 只清临时配置'
-        );
-        if (alsoImages) target = 'all';
-      }
-    } catch (err) { /* 拿不到就按默认清 */ }
-
-    try {
-      const res = await fetch(API + '/api/storage/clean', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target: target }),
-      });
-      const data = await res.json();
-      $('cleanBtn').textContent = data.freed ? '已清 ' + humanSize(data.freed) : '无需清理';
-      setTimeout(refreshStorage, 2000);
-    } catch (err) {
-      $('cleanBtn').textContent = '清理失败';
-      setTimeout(refreshStorage, 2000);
-    }
   }
 
   /* ---------------- 绑定 ---------------- */
@@ -2307,7 +2578,23 @@
   $('kwMode').onchange = refreshKeyword;
   $('kwOnly').onchange = refreshKeyword;
   $('loginBtn').onclick = openLogin;
-  $('cleanBtn').onclick = cleanStorage;
+  $('cleanBtn').onclick = toggleCachePop;
+  $('cachePop').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-act]');
+    if (!btn) return;
+    cacheAction(btn.dataset.act, btn.dataset.name, btn);
+  });
+  // 点面板外面关掉。要排除触发按钮本身，否则 mousedown 先关、
+  // 紧接着 click 又打开，看起来像点不动。
+  document.addEventListener('mousedown', (ev) => {
+    const pop = $('cachePop');
+    if (pop.classList.contains('hidden')) return;
+    if (pop.contains(ev.target) || $('cleanBtn').contains(ev.target)) return;
+    show(pop, false);
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') show($('cachePop'), false);
+  });
 
   document.querySelectorAll('.viz-btn').forEach((btn) => {
     btn.onclick = () => {
