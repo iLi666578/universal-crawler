@@ -147,6 +147,7 @@ function ok(cond, name) {
 function near(a, b) { return Math.abs(a - b) < 1e-6; }
 const COUNT = { type: 'count' };
 const AVG = { type: 'avg', col: '价格' };
+const SUM = { type: 'sum', col: '价格' };
 
 /* 1. avg 模式下「其他」必须是加权总均值，不能把各组的平均值相加 */
 const avgRows = [];
@@ -221,6 +222,42 @@ const axisRe = /fill="#9A9890">([^<]+)<\/text>/g;
 let am, axis = [];
 while ((am = axisRe.exec(onePerDay)) !== null) axis.push(am[1]);
 ok(axis.length > 0 && axis.every((s) => Number.isInteger(Number(s))), '每天 1 条时轴刻度全是整数');
+
+/* 6. 维度语义与摘要：分类维度不能当趋势看，求和必须能算出合计 */
+const catRows = [
+  { '标题': '【2025安赛龙系列】10688YX 男款运动POLO衫', '价格': '920' },
+  { '标题': '【2025安赛龙系列】15227YX 男款运动短裤', '价格': '850' },
+  { '标题': '【2025安赛龙系列】10687YX 男款运动背心', '价格': '780' }
+];
+const catAgg = aggregate(catRows, '标题', SUM);
+ok(dimensionKind(catAgg) === 'category', '商品标题构成的维度判为分类');
+const catStats = summaryStats(catAgg, SUM);
+ok(near(catStats.value, 2550) && catStats.n === 3, '求和摘要 = 各项之和 2550，样本 3 条');
+const dayAgg = aggregate(
+  [{ '时间': '2026-11-01' }, { '时间': '2026-11-02' }, { '时间': '2026-11-03' }], '时间', COUNT);
+ok(dimensionKind(dayAgg) === 'time', '日期维度判为时间序列');
+const AVG_V = { type: 'avg', col: 'v' };
+const avgAgg = aggregate(
+  [{ 'g': 'A', 'v': '10' }, { 'g': 'A', 'v': '20' }, { 'g': 'B', 'v': '60' }], 'g', AVG_V);
+const avgStats = summaryStats(avgAgg, AVG_V);
+ok(near(avgStats.value, 30), '平均摘要是加权平均 (10+20+60)/3 = 30');
+ok(dimensionKind(aggregate([{ 'g': '只有一个' }], 'g', COUNT)) === 'single', '单分类维度单独标记');
+
+/* 7. 长标题共享前缀时，轴标签要露出差异部分，不能全部截成同一个 */
+const longKeys = [
+  '【2025安赛龙系列】10688YX 男款运动POLO衫',
+  '【2025安赛龙系列】15227YX 男款运动短裤',
+  '【2025安赛龙系列】10687YX 男款运动背心'
+];
+const affix = commonAffix(longKeys);
+ok(affix.pre.indexOf('【2025安赛龙系列】') === 0, '识别出公共前缀');
+ok(shortKey(longKeys[0], affix).indexOf('10688YX') === 0, '剥离前缀后标签从商品编号开始');
+ok(shortKey(longKeys[0], affix) !== shortKey(longKeys[1], affix), '不同商品的标签不再相同');
+const lineCatSvg = svgLine(prepare(catAgg, 'line', SUM).items);
+const labelRe = /<text[^>]*fill="#6E6C64"[^>]*>([^<]*)<\/text>/g;
+let lm, chartLabels = [];
+while ((lm = labelRe.exec(lineCatSvg)) !== null) chartLabels.push(lm[1]);
+ok(chartLabels.length >= 3 && new Set(chartLabels).size === chartLabels.length, '折线横轴标签互不相同');
 
 console.log(failures ? '\n数值断言有 ' + failures + ' 项没过' : '\n数值断言全部通过');
 if (failures) process.exitCode = 1;

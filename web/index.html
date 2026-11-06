@@ -241,6 +241,14 @@
     .table-wrap{max-height:none}
   }
 
+  /* 图表摘要与语义提示 */
+  .chart-summary{display:flex;flex-wrap:wrap;gap:4px 20px;margin:0 0 8px;font-size:12px;color:#3D3B36;line-height:1.6}
+  .chart-summary b{font-weight:500;color:#9A9890;margin-right:5px}
+  .chart-hint{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 10px;padding:8px 12px;
+    font-size:12px;line-height:1.6;color:#7A5200;background:#FFF8E8;border:1px solid #F0E2BE;border-radius:8px}
+  .chart-hint b{font-weight:600}
+  .chart-hint .btn{flex:none}
+
   /* 关键词命中 */
   .keyword-bar{
     display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap;
@@ -1319,6 +1327,68 @@
     return key;
   }
 
+  /* 同一批标题往往共享「【2025安赛龙系列】」这种长前缀，直接截断会让
+     8 个标签全变成「【2025安赛龙...」。先剥掉公共前后缀，差异部分才露出来。 */
+  function commonAffix(keys) {
+    if (keys.length < 2) return { pre: '', suf: '' };
+    let pre = keys[0];
+    let suffix = keys[0];
+    keys.forEach((k) => {
+      let i = 0;
+      while (i < pre.length && i < k.length && pre[i] === k[i]) i += 1;
+      pre = pre.slice(0, i);
+      let j = 0;
+      while (j < suffix.length && j < k.length && suffix[suffix.length - 1 - j] === k[k.length - 1 - j]) j += 1;
+      suffix = suffix.slice(suffix.length - j);
+    });
+    /* 别把型号从中间切断：三个商品都叫 10688YX/15227YX/10687YX 时，
+       公共前缀会多吃一个 "1"，剥完只剩 "0688YX"。回退到字母数字串的开头。 */
+    let cut = pre.length;
+    while (cut > 0 && /[A-Za-z0-9]/.test(pre[cut - 1])) cut -= 1;
+    pre = cut >= 3 ? pre.slice(0, cut) : '';
+
+    let start = 0;
+    while (start < suffix.length && /[A-Za-z0-9]/.test(suffix[start])) start += 1;
+    suffix = start < suffix.length && suffix.length - start >= 3 ? suffix.slice(start) : '';
+
+    if (pre.length >= keys[0].length) pre = '';
+    if (suffix.length >= keys[0].length) suffix = '';
+    if (pre.length + suffix.length >= keys[0].length) return { pre: '', suf: '' };
+    return { pre: pre, suf: suffix };
+  }
+
+  function shortKey(key, affix) {
+    let s = shortLabel(String(key));
+    if (affix && affix.pre && s.indexOf(affix.pre) === 0) s = s.slice(affix.pre.length);
+    if (affix && affix.suf && s.length > affix.suf.length && s.slice(-affix.suf.length) === affix.suf) {
+      s = s.slice(0, -affix.suf.length);
+    }
+    s = s.trim();
+    return s || String(key);
+  }
+
+  /* 维度语义决定图表能不能表达出信息：
+     time 才适合看趋势，category 只能比大小，single 连分布都谈不上。 */
+  function dimensionKind(aggregated) {
+    if (!aggregated.length) return 'empty';
+    const dated = aggregated.filter((d) => isDateKey(d.key)).length;
+    if (dated >= 2 && dated / aggregated.length >= 0.8) return 'time';
+    if (aggregated.length === 1) return 'single';
+    return 'category';
+  }
+
+  /* 图上方那一行数字：求和就是合计、平均是加权平均、计数是总条数。
+     用户问"求和怎么是多档折线"，本质是图上从来没把合计写出来过。 */
+  function summaryStats(aggregated, metric) {
+    const n = aggregated.reduce((s, d) => s + d.n, 0);
+    const sum = aggregated.reduce((s, d) => s + d.sum, 0);
+    return {
+      n: n,
+      sum: sum,
+      value: metric.type === 'count' ? n : (metric.type === 'avg' ? (n ? sum / n : 0) : sum),
+    };
+  }
+
   /* 把上下界凑成整齐刻度，避免纵轴出现 8.3、5.5 这种数。
      有负值时以 0 为基线做双向刻度，不再假设所有指标都 >= 0。 */
   function scaleFor(lo, hi, integer) {
@@ -1341,13 +1411,14 @@
   }
 
   function axisLabels(data, pad, ih, xs, rotate) {
+    const affix = commonAffix(data.map((d) => String(d.key)));
     let out = '';
     // 点太多时抽稀，否则标签会糊成一片
     const every = Math.max(1, Math.ceil(data.length / 12));
     data.forEach((d, i) => {
       if (i % every !== 0 && i !== data.length - 1) return;
       const cx = xs[i];
-      const label = trunc(shortLabel(d.key), rotate ? 10 : 8);
+      const label = trunc(shortKey(d.key, affix), rotate ? 12 : 8);
       if (rotate) {
         out += '<text x="' + cx + '" y="' + (pad.t + ih + 14) + '" font-size="11" fill="#6E6C64" text-anchor="end" transform="rotate(-34 ' + cx + ' ' + (pad.t + ih + 14) + ')">' + esc(label) + '</text>';
       } else {
@@ -1479,6 +1550,16 @@
     if (!has) $('vizCount').textContent = '';
   }
 
+  /* 工具栏按钮和图表里的「改用…」提示共用这一条切换路径 */
+  function setChartType(type) {
+    state.chartType = type;
+    paintToolbar();
+    if (!type) { hideCharts(); return; }
+    renderChart();
+    const el = ELS[state.mode];
+    if (el) show($(el.box), true);
+  }
+
   function hideCharts() {
     show($('uChartBox'), false);
     show($('chartBox'), false);
@@ -1551,17 +1632,51 @@
     setExport(true);
 
     const label = metric.type === 'count' ? '条数' : (metric.type === 'avg' ? '平均 ' : '合计 ') + metric.col;
-    const unit = dim + ' / ' + label;
-    const note = state.chartType !== 'pie'
-      ? '<div class="chart-legend-note" style="font-size:11.5px;color:#9A9890;margin-top:4px">' + esc(unit) + '</div>'
-      : '';
+    const kind = dimensionKind(aggregated);
+    const stats = summaryStats(aggregated, metric);
+    const valueLabel = metric.type === 'avg' ? '平均' : '合计';
+    const metricText = metric.type === 'count' ? '计数（条数）'
+      : (metric.type === 'avg' ? '平均' : '求和') + ' · ' + metric.col;
+    const kindText = { time: '时间序列', category: '分类', single: '只有 1 类' }[kind] || '';
+    const missing = metric.type === 'count' ? 0 : data.rows.length - stats.n;
+
+    /* 图上先给结论：维度是什么类型、指标怎么算、合计多少、用了多少条样本。
+       用户问"求和怎么是多档折线"，就是因为以前图上从来没写过合计。 */
+    const summary = '<div class="chart-summary">'
+      + '<span data-sum="维度"><b>维度</b> ' + esc(dim) + ' · ' + kindText
+      + (aggregated.length > 1 ? '（' + aggregated.length + ' 类）' : '') + '</span>'
+      + '<span data-sum="指标"><b>指标</b> ' + esc(metricText) + '</span>'
+      + '<span data-sum="' + valueLabel + '"><b>' + valueLabel + '</b> ' + fmt(stats.value) + '</span>'
+      + '<span data-sum="样本"><b>样本</b> ' + stats.n + ' 条</span>'
+      + (missing > 0 ? '<span data-sum="缺数值"><b>缺数值</b> ' + missing + ' 条</span>' : '')
+      + '</div>';
+
+    let hint = '';
+    if (kind === 'category' && state.chartType === 'line') {
+      hint = '<div class="chart-hint"><span>「' + esc(dim) + '」是<b>分类维度</b>，折线把不同类按数值高低连起来，容易被误读成趋势；看排行，用柱状图更准确。</span>'
+        + '<button class="btn ghost small" data-switch="bar">改用柱状图</button></div>';
+    } else if (kind === 'time' && state.chartType === 'bar') {
+      hint = '<div class="chart-hint"><span>「' + esc(dim) + '」是时间序列，<b>折线更能看出走势</b>；柱状图更适合看单日数量。</span>'
+        + '<button class="btn ghost small" data-switch="line">改用折线图</button></div>';
+    } else if (kind === 'time' && state.chartType === 'pie') {
+      hint = '<div class="chart-hint"><span>时间维度做占比意义有限（每个日期各占一块），<b>看走势用折线</b>更直接。</span>'
+        + '<button class="btn ghost small" data-switch="line">改用折线图</button></div>';
+    } else if (kind === 'single') {
+      hint = '<div class="chart-hint"><span>这一列只有 1 个分类，图上只有单个点/柱；换个维度，或直接看上面的合计。</span></div>';
+    }
+
     const notes = result.notes.length
       ? '<div class="chart-notes" style="font-size:11.5px;color:#BA7517;margin-top:2px">' + esc(result.notes.join(' · ')) + '</div>'
       : '';
-    canvas.innerHTML =
-      (state.chartType === 'bar' ? svgBar(list)
+    canvas.innerHTML = summary + hint
+      + (state.chartType === 'bar' ? svgBar(list)
         : state.chartType === 'line' ? svgLine(list)
-          : svgPie(list, label)) + note + notes;
+          : svgPie(list, label)) + notes;
+
+    /* 提示条上的「改用柱状图 / 折线图」直接切类型，不用再去左边工具栏找 */
+    canvas.querySelectorAll('[data-switch]').forEach((btn) => {
+      btn.onclick = () => setChartType(btn.dataset.switch);
+    });
     show(box, true);
   }
 
@@ -1606,15 +1721,20 @@
     bg.setAttribute('fill', '#FFFFFF');
     clone.insertBefore(bg, clone.firstChild);
 
+    /* 把图上那行「维度 / 指标 / 合计 / 样本」原样写进导出图，
+       否则单张图发给别人看不出在统计什么 */
     const el = ELS[state.mode];
-    const note = el ? $(el.canvas).querySelector('.chart-legend-note') : null;
-    if (note && note.textContent) {
+    const sumBox = el ? $(el.canvas).querySelector('.chart-summary') : null;
+    const parts = sumBox
+      ? [...sumBox.querySelectorAll('[data-sum]')].map((s) => s.textContent.trim().replace(/\s+/g, ' '))
+      : [];
+    if (parts.length) {
       const label = document.createElementNS(SVG_NS, 'text');
-      label.setAttribute('x', 16);
+      label.setAttribute('x', 14);
       label.setAttribute('y', 18);
       label.setAttribute('font-size', '11');
-      label.setAttribute('fill', '#9A9890');
-      label.textContent = note.textContent;
+      label.setAttribute('fill', '#6E6C64');
+      label.textContent = parts.join(' · ');
       clone.appendChild(label);
     }
 
@@ -1722,10 +1842,8 @@
     btn.onclick = () => {
       if (btn.disabled) return;
       const type = btn.dataset.type;
-      state.chartType = state.chartType === type ? null : type;
-      paintToolbar();
-      if (!state.chartType) { hideCharts(); return; }
-      renderChart();
+      setChartType(state.chartType === type ? null : type);
+      if (!state.chartType) return;
       const el = ELS[state.mode];
       if (el) $(el.box).scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     };
