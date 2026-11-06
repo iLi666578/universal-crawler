@@ -30,7 +30,6 @@ from core.images import (
     purge as purge_images,
     remove_set as remove_image_set,
     sweep_partials,
-    total_bytes as images_bytes,
 )
 from core.keyword import HIT_COLUMNS, annotate, parse_keywords, public_row
 from core.paths import ADAPTER_DIR, OUT_DIR, WEB_DIR, ensure_user_files
