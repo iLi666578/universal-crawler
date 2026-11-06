@@ -166,6 +166,8 @@
   }
   .progress-top{display:flex;justify-content:space-between;font-size:12.5px;color:var(--muted);margin-bottom:10px}
   .progress-top b{font-weight:500;color:var(--text);font-variant-numeric:tabular-nums}
+  .progress-stats{display:flex;flex-wrap:wrap;gap:4px 18px;font-size:12px;color:var(--muted);margin:0 0 10px;line-height:1.55}
+  .progress-stats b{font-weight:500;color:var(--text);font-variant-numeric:tabular-nums}
   .bar{height:6px;background:#EDEBE4;border-radius:3px;overflow:hidden}
   .bar-fill{height:100%;width:0;background:var(--accent);border-radius:3px;transition:width .3s ease}
   .bar-fill.indeterminate{
@@ -380,6 +382,7 @@
             <span id="uLabel">准备中…</span>
             <span><b id="uPct">0%</b></span>
           </div>
+          <div class="progress-stats" id="uStats"></div>
           <div class="bar"><div class="bar-fill" id="uFill"></div></div>
           <div class="log" id="uLog"></div>
         </section>
@@ -450,6 +453,7 @@
             <span id="progressLabel">准备中…</span>
             <span><b id="progressPct">0%</b></span>
           </div>
+          <div class="progress-stats" id="stats"></div>
           <div class="bar"><div class="bar-fill" id="barFill"></div></div>
           <div class="log" id="log"></div>
         </section>
@@ -720,6 +724,120 @@
     $('log').innerHTML = '';
   }
 
+  /* ---------------- 速度统计 ---------------- */
+
+  /* 两种模式上报的字段不一样，但都够算速度：
+       通用  stage=extracted → rows / pages
+       适配器 phase=page     → total_seen / written / page / pages
+     开始时间用前端自己的时钟，不必改后端接口。 */
+  const statState = { universal: null, adapter: null };
+
+  function resetStats(mode, totalPages) {
+    statState[mode] = {
+      start: Date.now(),
+      total: Math.max(1, parseInt(totalPages, 10) || 1),
+      samples: [],
+      lastDone: 0,
+      lastPages: 0,
+    };
+    $(mode === 'universal' ? 'uStats' : 'stats').textContent =
+      '速度 计算中… · 已完成 0 条 · 剩余 计算中…';
+  }
+
+  function statValue(mode, p) {
+    if (mode === 'universal') {
+      return {
+        done: Number(p.rows) || 0,
+        added: Number(p.rows) || 0,
+        pages: Number(p.pages) || 0,
+        total: 0,
+      };
+    }
+    return {
+      done: Number(p.total_seen) || 0,
+      added: Number(p.written) || 0,
+      pages: Number(p.page) || 0,
+      total: Number(p.pages) || 0,
+    };
+  }
+
+  function humanEta(sec) {
+    if (sec === null || !isFinite(sec) || sec < 0) return '计算中…';
+    if (sec < 1) return '不到 1 秒';
+    if (sec < 60) return '约 ' + Math.round(sec) + ' 秒';
+    if (sec < 3600) {
+      const m = Math.floor(sec / 60);
+      const s = Math.round(sec % 60);
+      return '约 ' + m + ' 分' + (s ? ' ' + s + ' 秒' : '');
+    }
+    const h = Math.floor(sec / 3600);
+    const m = Math.round((sec % 3600) / 60);
+    return '约 ' + h + ' 小时' + (m ? ' ' + m + ' 分' : '');
+  }
+
+  function updateStats(mode, p) {
+    const st = statState[mode];
+    if (!st) return;
+    const v = statValue(mode, p);
+    /* 阶段切换时后端会发不带 rows/pages 的中间态（如按钮翻页前的 rendering），
+       累计数不能因此倒回 0；只取历史最大值 */
+    st.lastDone = Math.max(st.lastDone, v.done);
+    st.lastPages = Math.max(st.lastPages, v.pages);
+    v.done = st.lastDone;
+    v.pages = st.lastPages;
+    const now = Date.now();
+    const elapsed = Math.max(0.001, (now - st.start) / 1000);
+    st.samples.push({ t: now, done: v.done });
+    if (st.samples.length > 10) st.samples.shift();
+
+    /* 用最近 10 个采样点算增量速度，比全程平均更贴近当前状态：
+       首页渲染那几秒不该把后面的速度一直拉低 */
+    const first = st.samples[0];
+    const span = (now - first.t) / 1000;
+    let speed = v.done / elapsed;
+    if (st.samples.length >= 3 && span >= 1.5 && v.done > first.done) {
+      speed = (v.done - first.done) / span;
+    }
+
+    const total = v.total || st.total;
+    const left = Math.max(0, total - v.pages);
+    /* 不知道总共多少条，但知道还要翻几页，所以按「页均耗时」估剩余 */
+    const perPage = v.pages > 0 ? elapsed / v.pages : 0;
+    const eta = left > 0 && perPage > 0 ? left * perPage : null;
+
+    const speedText = v.done > 0 ? speed.toFixed(1) + ' 条/秒' : '计算中…';
+    const doneText = v.done + ' 条'
+      + (mode === 'adapter' ? '（新增 ' + v.added + '）' : '')
+      + ' · ' + v.pages + '/' + total + ' 页';
+    const leftText = left > 0 ? humanEta(eta) + '（还剩 ' + left + ' 页）' : '即将完成';
+
+    $(mode === 'universal' ? 'uStats' : 'stats').innerHTML =
+      '<span>速度 <b>' + esc(speedText) + '</b></span>'
+      + '<span>已完成 <b>' + esc(doneText) + '</b></span>'
+      + '<span>剩余 <b>' + esc(leftText) + '</b></span>';
+
+    /* 通用抓取原本只有不确定动画；一旦开始出页，就按页数画真实进度 */
+    if (mode === 'universal' && v.pages > 0) {
+      const pct = Math.min(99, Math.round((v.pages / total) * 100));
+      $('uFill').className = 'bar-fill';
+      $('uFill').style.width = pct + '%';
+      $('uPct').textContent = pct + '%';
+    }
+  }
+
+  function finishStats(mode, result, ok) {
+    const st = statState[mode];
+    if (!st) return;
+    const done = Number(result && (result.written ?? result.parsed)) || 0;
+    const elapsed = Number(result && result.elapsed)
+      || Math.max(0.001, (Date.now() - st.start) / 1000);
+    const speed = elapsed > 0 ? (done / elapsed).toFixed(1) : '—';
+    $(mode === 'universal' ? 'uStats' : 'stats').innerHTML =
+      '<span>' + (ok ? '完成' : '已中断') + ' <b>' + done + ' 条</b></span>'
+      + '<span>耗时 <b>' + elapsed.toFixed(1) + 's</b></span>'
+      + '<span>平均 <b>' + speed + ' 条/秒</b></span>';
+  }
+
   /* ---------------- 轮询 ---------------- */
 
   function poll(jobId, onProgress, onDone, onFail) {
@@ -771,6 +889,7 @@
     $('uLabel').textContent = '正在打开页面…';
     $('uFill').className = 'bar-fill indeterminate';
     $('uPct').textContent = '';
+    resetStats('universal', $('uPagesInput').value);
 
     try {
       const res = await fetch(API + '/api/discover', {
@@ -789,6 +908,7 @@
         data.job_id,
         (job) => {
           const p = job.progress || {};
+          updateStats('universal', p);
           if (p.stage === 'fetching') { $('uLabel').textContent = '正在打开页面…'; }
           else if (p.stage === 'rendering') { $('uLabel').textContent = '页面需要 JS 渲染，正在用浏览器打开…'; }
           else if (p.stage === 'rendered') { $('uLabel').textContent = '渲染完成，正在分析…'; }
@@ -812,6 +932,7 @@
           $('uLabel').textContent = '完成';
 
           const r = job.result || {};
+          finishStats('universal', r, true);
           const columns = r.columns || [];
           const rows = [];
           renderTableFromJob(jobId, columns, rows, r);
@@ -823,6 +944,7 @@
           $('uFill').style.width = '100%';
           $('uPct').textContent = '';
           $('uLabel').textContent = '没有识别出来';
+          finishStats('universal', {}, false);
           $('uErrorBox').textContent = msg;
           show($('uErrorBox'), true);
         }
@@ -1059,6 +1181,7 @@
     $('barFill').style.width = '0%';
     $('progressPct').textContent = '0%';
     $('progressLabel').textContent = '提交任务…';
+    resetStats('adapter', $('pagesInput').value);
 
     try {
       const res = await fetch(API + '/api/jobs', {
@@ -1078,6 +1201,7 @@
         data.job_id,
         (job) => {
           const p = job.progress || {};
+          updateStats('adapter', p);
           if (p.phase === 'start') {
             $('progressLabel').textContent = '开始抓取，共 ' + p.pages + ' 页';
           } else if (p.phase === 'page') {
@@ -1100,6 +1224,7 @@
           $('progressLabel').textContent = '完成';
 
           const r = job.result || {};
+          finishStats('adapter', r, true);
           // 轮询会漏掉跑得快的页码，结束时用后端的逐页摘要补画
           if (Array.isArray(r.page_log)) {
             const total = r.page_log.length;
@@ -1115,6 +1240,7 @@
           $('runBtn').disabled = false;
           $('runBtn').textContent = '重试';
           $('progressLabel').textContent = '失败';
+          finishStats('adapter', {}, false);
           $('errorBox').textContent = msg;
           show($('errorBox'), true);
         }

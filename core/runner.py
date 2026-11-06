@@ -84,7 +84,8 @@ def run(
         )
         print()
 
-    emit({"phase": "start", "page": 0, "pages": total_pages, "parsed": 0, "added": 0, "written": 0})
+    emit({"phase": "start", "page": 0, "pages": total_pages,
+          "parsed": 0, "added": 0, "written": 0, "total_seen": 0})
 
     fetcher = Fetcher(headers=adapter.headers)
     dedupe = Dedupe(state_path, namespace=adapter.name) if use_dedupe else None
@@ -124,7 +125,8 @@ def run(
                     )
                 if not quiet:
                     print(f"  [{index + 1}/{total_pages}] 失败：{exc}")
-                emit({"phase": "page_error", "page": index + 1, "pages": total_pages, "error": str(exc)})
+                emit({"phase": "page_error", "page": index + 1, "pages": total_pages,
+                      "error": str(exc), "written": written, "total_seen": seen_total})
                 page_log.append(
                     {
                         "page": index + 1,
@@ -141,7 +143,8 @@ def run(
             except Exception as exc:  # 单页失败不该拖垮整个任务
                 if not quiet:
                     print(f"  [{index + 1}/{total_pages}] 失败：{exc}")
-                emit({"phase": "page_error", "page": index + 1, "pages": total_pages, "error": str(exc)})
+                emit({"phase": "page_error", "page": index + 1, "pages": total_pages,
+                      "error": str(exc), "written": written, "total_seen": seen_total})
                 page_log.append(
                     {
                         "page": index + 1,
