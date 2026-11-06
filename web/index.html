@@ -222,6 +222,19 @@
   .notice.warn{
     background:#FDF6E7;color:#8A6A1F;border-color:#F0DFB8;
   }
+  .img-note{
+    display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+    margin:0 0 12px;padding:9px 13px;border-radius:9px;font-size:12.5px;
+    background:var(--accent-weak);color:var(--accent-dark);border:1px solid #CDE9DE;
+  }
+  .img-note b{font-weight:500}
+  .img-note .sub{opacity:.78}
+  /* 没下到图不是"成功"，别用绿色，免得被当成一切正常 */
+  .img-note.muted{background:#F3F2EC;border-color:var(--border);color:var(--muted)}
+  /* .btn.link 全局带 margin-left:auto，两个都带会把间距平分掉，这里必须归零 */
+  .img-note .btn.link{margin-left:0;color:var(--accent-dark)}
+  .img-note .btn.link.act{margin-left:auto}
+  .img-note .btn.link:last-child{color:var(--muted);font-weight:400}
   .btn[aria-disabled="true"]{opacity:.4;pointer-events:none}
   .empty-row td{
     padding:28px 16px;text-align:center;color:var(--faint);font-size:13px;
@@ -368,6 +381,10 @@
             <input id="visibleInput" type="checkbox">
             <span>真实窗口</span>
           </label>
+          <label class="check" title="把表里的图片地址逐张下到 out/images/，按任务分目录，可整体清理">
+            <input id="uImagesInput" type="checkbox">
+            <span>下载图片</span>
+          </label>
           <button class="btn primary" id="uRunBtn">开始抓取</button>
         </section>
 
@@ -411,6 +428,7 @@
             </div>
             <a class="btn ghost" id="uDownloadBtn" download>下载 CSV</a>
           </div>
+          <div class="img-note hidden" id="uImgNote"></div>
           <div class="table-wrap">
             <table>
               <thead><tr id="uTheadRow"></tr></thead>
@@ -444,6 +462,10 @@
           <label class="check">
             <input id="dedupeInput" type="checkbox" checked>
             <span>跳过重复</span>
+          </label>
+          <label class="check" title="把表里的图片地址逐张下到 out/images/，按任务分目录，可整体清理">
+            <input id="imagesInput" type="checkbox">
+            <span>下载图片</span>
           </label>
           <button class="btn primary" id="runBtn">开始采集</button>
         </section>
@@ -482,6 +504,7 @@
             </div>
             <a class="btn ghost" id="downloadBtn" download>下载 CSV</a>
           </div>
+          <div class="img-note hidden" id="imgNote"></div>
           <div class="table-wrap">
             <table>
               <thead><tr id="theadRow"></tr></thead>
@@ -688,6 +711,7 @@
     show($('uPanel'), true);
     show($('uErrorBox'), false);
     show($('uResultBox'), false);
+    show($('uImgNote'), false);
     show($('uNotice'), false);
     hideCharts();
     state.chartType = null;
@@ -717,6 +741,7 @@
     show($('panel'), true);
     show($('progressBox'), false);
     show($('resultBox'), false);
+    show($('imgNote'), false);
     show($('errorBox'), false);
     hideCharts();
     state.chartType = null;
@@ -878,6 +903,7 @@
     show($('uErrorBox'), false);
     show($('uNotice'), false);
     show($('uResultBox'), false);
+    show($('uImgNote'), false);
     hideCharts();
     state.viz.universal = null;
     paintToolbar();
@@ -899,6 +925,7 @@
           url: url,
           pages: parseInt($('uPagesInput').value, 10) || 1,
           visible: $('visibleInput').checked,
+          images: $('uImagesInput').checked,
         }),
       });
       const data = await res.json();
@@ -908,6 +935,15 @@
         data.job_id,
         (job) => {
           const p = job.progress || {};
+          if (p.phase === 'images') {
+            const pct = p.total ? Math.round((p.done / p.total) * 100) : 0;
+            $('uFill').className = 'bar-fill';
+            $('uFill').style.width = pct + '%';
+            $('uPct').textContent = pct + '%';
+            $('uLabel').textContent =
+              '下载图片 ' + p.done + ' / ' + p.total + '（已存 ' + p.saved + ' 张）';
+            return;
+          }
           updateStats('universal', p);
           if (p.stage === 'fetching') { $('uLabel').textContent = '正在打开页面…'; }
           else if (p.stage === 'rendering') { $('uLabel').textContent = '页面需要 JS 渲染，正在用浏览器打开…'; }
@@ -1064,6 +1100,7 @@
 
     $('downloadBtn').dataset.href = API + '/api/jobs/' + jobId + '/csv';
     setDownload($('downloadBtn'), (r.written ?? 0) > 0, '这次没有新增数据，CSV 没有变化');
+    renderImgNote($('imgNote'), r.images);
     show($('resultBox'), true);
   }
 
@@ -1108,6 +1145,7 @@
 
     $('uDownloadBtn').dataset.href = API + '/api/jobs/' + jobId + '/csv';
     setDownload($('uDownloadBtn'), parsed > 0, '这次没有抓到数据，没有可下载的文件');
+    renderImgNote($('uImgNote'), result.images);
     show($('uResultBox'), true);
 
     const requested = result.requested_pages || 1;
@@ -1170,6 +1208,7 @@
     $('runBtn').disabled = true;
     $('runBtn').textContent = '采集中…';
     show($('resultBox'), false);
+    show($('imgNote'), false);
     show($('errorBox'), false);
     show($('noticeBox'), false);
     hideCharts();
@@ -1192,6 +1231,7 @@
           pages: parseInt($('pagesInput').value, 10) || 1,
           append: $('appendInput').checked,
           dedupe: $('dedupeInput').checked,
+          images: $('imagesInput').checked,
         }),
       });
       const data = await res.json();
@@ -1201,6 +1241,16 @@
         data.job_id,
         (job) => {
           const p = job.progress || {};
+          if (p.phase === 'images') {
+            // 图片是抓完之后的附加阶段，别拿它去更新条/秒——
+            // 那会把已经稳定的速度数字搅乱
+            const pct = p.total ? Math.round((p.done / p.total) * 100) : 0;
+            $('barFill').style.width = pct + '%';
+            $('progressPct').textContent = pct + '%';
+            $('progressLabel').textContent =
+              '下载图片 ' + p.done + ' / ' + p.total + '（已存 ' + p.saved + ' 张）';
+            return;
+          }
           updateStats('adapter', p);
           if (p.phase === 'start') {
             $('progressLabel').textContent = '开始抓取，共 ' + p.pages + ' 页';
@@ -2118,6 +2168,88 @@
     return (i === 0 ? Math.round(v) : v.toFixed(v < 10 ? 1 : 0)) + ' ' + units[i];
   }
 
+  /* ---------------- 图片落盘 ---------------- */
+
+  function imgSummary(info) {
+    const bits = [];
+    if (info.duplicate) bits.push(info.duplicate + ' 条重复');
+    if (info.failed) bits.push(info.failed + ' 张失败');
+    if (info.skipped) bits.push(info.skipped + ' 张跳过');
+    if (info.stopped === 'count') bits.push('到张数上限');
+    if (info.stopped === 'bytes') bits.push('到容量上限');
+    return bits.join(' · ');
+  }
+
+  /* 摘要行只留最要紧的四个数，失败原因放 tooltip——
+     一行塞进"HTTP 403 ×7"这种细节，手机宽度上会折成三行。 */
+  function imgDetail(info) {
+    const lines = [];
+    lines.push('来源列：' + (info.column || '—'));
+    lines.push('计划 ' + info.total + ' 张，存下 ' + info.saved + ' 张');
+    if (info.duplicate) lines.push('重复地址 ' + info.duplicate + ' 条（同一张图的不同尺寸只算一次）');
+    if (info.failed) lines.push('失败 ' + info.failed + ' 张');
+    Object.keys(info.reasons || {}).forEach((k) => {
+      lines.push('    ' + k + ' ×' + info.reasons[k]);
+    });
+    if (info.stopped === 'count') lines.push('达到单任务张数上限，没有下全');
+    if (info.stopped === 'bytes') lines.push('达到单任务容量上限，没有下全');
+    lines.push('目录：' + (info.dir || 'out/images'));
+    return lines.join('\n');
+  }
+
+  async function openImagesFolder(name, btn) {
+    const old = btn.textContent;
+    btn.textContent = '打开中…';
+    try {
+      const res = await fetch(API + '/api/images/open', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: name }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || '打开失败');
+      btn.textContent = '已打开';
+    } catch (err) {
+      btn.textContent = '打开失败';
+      btn.title = err.message;
+    }
+    setTimeout(() => { btn.textContent = old; }, 2200);
+  }
+
+  function renderImgNote(el, info) {
+    if (!el) return;
+    if (!info) { show(el, false); return; }
+    show(el, true);
+
+    if (!info.saved) {
+      el.className = 'img-note muted';
+      el.innerHTML = '<span>没有下载图片：' + esc(info.reason || '未知原因') + '</span>';
+      return;
+    }
+    el.className = 'img-note';
+
+    const extra = imgSummary(info);
+    el.innerHTML =
+      '<span title="' + esc(imgDetail(info)) + '"><b>图片 ' + info.saved + ' 张</b>'
+      + (info.bytes ? ' · ' + humanSize(info.bytes) : '')
+      + (extra ? ' <span class="sub">（' + esc(extra) + '）</span>' : '')
+      + '</span>'
+      + '<button class="btn link act" data-open>打开文件夹</button>'
+      + '<button class="btn link" data-del>清理</button>';
+
+    el.querySelector('[data-open]').onclick = (ev) => openImagesFolder(info.name, ev.currentTarget);
+    el.querySelector('[data-del]').onclick = async (ev) => {
+      const btn = ev.currentTarget;
+      btn.textContent = '清理中…';
+      try {
+        await fetch(API + '/api/images/' + encodeURIComponent(info.name), { method: 'DELETE' });
+      } catch (err) { /* 忽略 */ }
+      el.innerHTML = '';
+      show(el, false);
+      refreshStorage();
+    };
+  }
+
   async function refreshStorage() {
     try {
       const res = await fetch(API + '/api/storage');
@@ -2126,16 +2258,35 @@
       $('cleanBtn').textContent = '缓存 ' + humanSize(s.total);
       $('cleanBtn').title =
         '抓取结果 ' + humanSize(s.out) +
+        (s.images ? '（其中图片 ' + humanSize(s.images) + '）' : '') +
         '\n登录态 ' + humanSize(s.browser) +
         '\n临时配置 ' + humanSize(s.temp) + '（' + s.temp_dirs + ' 个目录）' +
-        '\n\n点击清理临时配置';
+        '\n\n点击清理临时配置；图片在结果区点「清理」单独删';
     } catch (err) { /* 忽略 */ }
   }
 
   async function cleanStorage() {
     $('cleanBtn').textContent = '清理中…';
+    let target = 'temp';
     try {
-      const res = await fetch(API + '/api/storage/clean', { method: 'POST' });
+      // 图片是用户主动要的产物，不能被一次"清缓存"顺手带走。
+      // 只有在占得明显多的时候才问一句，平时就是清临时目录。
+      const info = await (await fetch(API + '/api/storage')).json();
+      if (info.images > 1024 * 1024 * 1024) {
+        const alsoImages = confirm(
+          '图片已经占了 ' + humanSize(info.images) + '。\n\n' +
+          '确定 = 连图片一起删\n取消 = 只清临时配置'
+        );
+        if (alsoImages) target = 'all';
+      }
+    } catch (err) { /* 拿不到就按默认清 */ }
+
+    try {
+      const res = await fetch(API + '/api/storage/clean', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: target }),
+      });
       const data = await res.json();
       $('cleanBtn').textContent = data.freed ? '已清 ' + humanSize(data.freed) : '无需清理';
       setTimeout(refreshStorage, 2000);

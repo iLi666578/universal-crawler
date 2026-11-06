@@ -23,6 +23,15 @@ from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
 from core.adapter import Adapter
+from core.images import (
+    download as download_images,
+    list_sets as image_sets,
+    pick_column as pick_image_column,
+    purge as purge_images,
+    remove_set as remove_image_set,
+    sweep_partials,
+    total_bytes as images_bytes,
+)
 from core.keyword import HIT_COLUMNS, annotate, parse_keywords, public_row
 from core.paths import ADAPTER_DIR, OUT_DIR, WEB_DIR, ensure_user_files
 from core.runner import run as run_crawl
@@ -41,6 +50,11 @@ ensure_user_files()
 # 上次运行遗留的浏览器临时配置一个几十上百 MB，启动时先清掉
 try:
     cleanup_temp_profiles()
+except Exception:
+    pass
+# 图片目录里被强杀留下的半截文件，界面上看不见，只能启动时扫掉
+try:
+    sweep_partials()
 except Exception:
     pass
 
@@ -65,6 +79,8 @@ class RunRequest(BaseModel):
     pages: int | None = Field(default=None, ge=1, le=200)
     append: bool = True
     dedupe: bool = True
+    images: bool = False
+    image_limit: int | None = Field(default=None, ge=1, le=600)
 
 
 class DiscoverRequest(BaseModel):
@@ -72,6 +88,8 @@ class DiscoverRequest(BaseModel):
     pages: int = Field(default=1, ge=1, le=20)
     render: str = "auto"
     visible: bool = False
+    images: bool = False
+    image_limit: int | None = Field(default=None, ge=1, le=600)
 
 
 class LoginRequest(BaseModel):
@@ -105,6 +123,49 @@ def _adapter_path(name: str) -> str:
     return path
 
 
+def _collect_images(
+    rows: list[dict],
+    columns: list[str],
+    page_url: str,
+    job_name: str,
+    limit: int | None,
+    hook,
+) -> dict:
+    """抓完之后把图片落到 out/images/。
+
+    刻意排在表格和 CSV 都写好之后：图片是附加产物，下载慢或者部分失败
+    都不该让用户拿不到表格。所以这里的任何异常都只反映在返回值里。
+    """
+    if not rows:
+        return {"ok": False, "reason": "这次没有抓到数据，没有图可下"}
+
+    column = pick_image_column(columns, rows)
+    if not column:
+        return {"ok": False, "reason": "表里没有装图片地址的列"}
+
+    started = time.monotonic()
+    try:
+        # 先按全局水位线腾地方，别下到一半发现超配额
+        purged = purge_images()
+        if purged.get("removed"):
+            print(f"    图片配额触发，先清了 {purged['removed']} 个旧目录")
+
+        report = download_images(
+            job_name,
+            rows,
+            column,
+            columns=columns,
+            page_url=page_url,
+            limit=limit,
+            on_progress=hook,
+        )
+    except Exception as exc:  # 图片失败不影响主任务
+        return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+
+    report["elapsed"] = round(time.monotonic() - started, 2)
+    return report
+
+
 def _worker(job_id: str, path: str, req: RunRequest) -> None:
     job = JOBS[job_id]
     job["status"] = "running"
@@ -125,6 +186,22 @@ def _worker(job_id: str, path: str, req: RunRequest) -> None:
         job["rows"] = result.pop("rows", [])
         job["parsed_rows"] = result.pop("parsed_rows", [])
         job["result"] = result
+
+        # 图片取自"本次解析到的全部行"，不是"新增行"。
+        # 去重全命中时新增是 0，但图还是该下——用户要的是这一批的封面，
+        # 不是"只有没见过的条目才配拥有图片"。
+        image_source = job.get("parsed_rows") or job["rows"]
+        if req.images and image_source:
+            stem = os.path.splitext(os.path.basename(result.get("out") or "images"))[0]
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            job["result"]["images"] = _collect_images(
+                image_source,
+                result.get("columns") or [],
+                result.get("url") or "",
+                f"{stem}_{stamp}",
+                req.image_limit,
+                hook,
+            )
 
         blocked = result.get("blocked")
         if blocked and not result.get("written"):
@@ -264,6 +341,14 @@ def _universal_worker(job_id: str, req: DiscoverRequest) -> None:
             "out": out_path if rows else None,
             "elapsed": round(time.time() - job["started_at"], 2),
         }
+
+        # 图片目录和 CSV 同名，用户能直接对上"这份表配的是哪批图"
+        if req.images and rows:
+            job_name = os.path.splitext(os.path.basename(out_path))[0]
+            job["result"]["images"] = _collect_images(
+                rows, columns, req.url, job_name, req.image_limit, hook
+            )
+
         job["status"] = "done"
     except Exception as exc:
         job["error"] = f"{type(exc).__name__}: {exc}"
@@ -301,14 +386,90 @@ def remove_session(name: str) -> dict:
 
 @app.get("/api/storage")
 def get_storage() -> dict:
-    return storage_report()
+    report = storage_report()
+    return report
+
+
+class CleanRequest(BaseModel):
+    target: str = Field(default="temp", pattern="^(temp|images|all)$")
 
 
 @app.post("/api/storage/clean")
-def clean_storage() -> dict:
-    result = cleanup_temp_profiles()
-    result["report"] = storage_report()
-    return result
+def clean_storage(req: CleanRequest | None = None) -> dict:
+    """清理缓存。
+
+    默认只清临时浏览器配置——那是真正的空间黑洞，删了也不心疼。
+    图片要用户明确指定才删：那是他们主动要的产物，不该被一次
+    "清一下缓存"顺手带走。
+    """
+    target = (req.target if req else "temp") or "temp"
+
+    freed = 0
+    removed = 0
+    if target in ("temp", "all"):
+        result = cleanup_temp_profiles()
+        freed += result.get("freed", 0)
+        removed += result.get("removed", 0)
+
+    if target in ("images", "all"):
+        for item in image_sets():
+            outcome = remove_image_set(item["name"])
+            if outcome.get("ok"):
+                freed += outcome.get("freed", 0)
+                removed += 1
+
+    return {
+        "freed": freed,
+        "removed": removed,
+        "target": target,
+        "report": storage_report(),
+    }
+
+
+@app.get("/api/images")
+def get_images() -> dict:
+    """图片目录清单：每个任务一组，能整块删。"""
+    sets = image_sets()
+    return {
+        "sets": sets,
+        "total": sum(s["bytes"] for s in sets),
+        "count": len(sets),
+    }
+
+
+@app.delete("/api/images/{name}")
+def delete_images(name: str) -> dict:
+    outcome = remove_image_set(name)
+    outcome["report"] = storage_report()
+    return outcome
+
+
+class OpenRequest(BaseModel):
+    name: str
+
+
+@app.post("/api/images/open")
+def open_images_folder(req: OpenRequest) -> dict:
+    """在资源管理器里打开图片目录。
+
+    桌面版里这个是刚需：用户看到"已存 40 张"，下一步就是想去看看
+    到底下下来什么，而不是自己去 C 盘翻路径。
+    """
+    from core.images import dir_path
+
+    folder = dir_path(req.name)
+    if not os.path.isdir(folder):
+        raise HTTPException(status_code=404, detail="目录不存在，可能已被清理")
+    try:
+        if hasattr(os, "startfile"):
+            os.startfile(folder)  # noqa: S606 - 只传本程序自己创建的目录
+        else:
+            raise HTTPException(status_code=400, detail="当前系统不支持直接打开目录")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"打开失败：{exc}")
+    return {"ok": True, "path": folder}
 
 
 @app.post("/api/discover")
@@ -486,4 +647,6 @@ def save_export(payload: ExportPayload) -> dict:
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="127.0.0.1", port=8000, log_level="warning")
+    # 端口被占时能换个再起，跑冒烟测试也不用改代码
+    port = int(os.environ.get("CRAWL_PORT", "8000"))
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")

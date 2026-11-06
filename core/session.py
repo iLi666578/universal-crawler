@@ -221,8 +221,19 @@ def storage_report() -> dict:
                 temp_total += _dir_size(path)
                 temp_count += 1
 
+    # 图片在 out/images 下，本来就含在 out 里。单独报一份是为了让用户
+    # 看清"空间到底被什么吃了"——几百 KB 的 CSV 和几百 MB 的图片
+    # 混在一个数字里，清理时根本不知道该删哪个。
+    try:
+        from .images import total_bytes as _images_bytes
+
+        images_size = _images_bytes()
+    except Exception:
+        images_size = 0
+
     report = {
         "out": _dir_size(out_dir) if os.path.isdir(out_dir) else 0,
+        "images": images_size,
         "state": _dir_size(state_dir) if os.path.isdir(state_dir) else 0,
         "browser": _dir_size(PROFILE_ROOT) if os.path.isdir(PROFILE_ROOT) else 0,
         "temp": temp_total,

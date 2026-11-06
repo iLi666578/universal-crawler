@@ -242,6 +242,7 @@ def run(
     elapsed = time.monotonic() - started
     result = {
         "adapter": adapter.name,
+        "url": adapter.url,
         "out": out,
         "written": written,
         "seen": seen_total,
