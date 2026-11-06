@@ -194,8 +194,16 @@ def _parse_dt(value: str, fmt: str | None) -> str:
 
 
 def _absolute(url: str, base: str) -> str:
+    """把页面里的相对地址补成绝对地址。
+
+    不能自己 lstrip("/") 再拼——`/img/a.png` 是**站根**相对，
+    拼到 `http://host/list` 上会变成 `http://host/list/img/a.png`，
+    凭空多一层目录。urljoin 就是专门处理这个的，交给它。
+    """
     if url.startswith("//"):
         return "https:" + url
     if url.startswith("http://") or url.startswith("https://"):
         return url
-    return urljoin(base + "/", url.lstrip("/")) if base else url
+    if not base:
+        return url
+    return urljoin(base, url)
