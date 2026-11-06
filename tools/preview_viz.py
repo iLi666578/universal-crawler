@@ -259,6 +259,42 @@ let lm, chartLabels = [];
 while ((lm = labelRe.exec(lineCatSvg)) !== null) chartLabels.push(lm[1]);
 ok(chartLabels.length >= 3 && new Set(chartLabels).size === chartLabels.length, '折线横轴标签互不相同');
 
+/* 8. 指标语义：中位数 / 最大 / 最小 / 销售额（单价 × 销量） */
+const priceRows = [
+  { 'g': 'A', '价格': '100' },
+  { 'g': 'A', '价格': '1000' },
+  { 'g': 'A', '价格': '120' },
+  { 'g': 'B', '价格': '300' }
+];
+const MED = { type: 'median', col: '价格' };
+const medA = aggregate(priceRows, 'g', MED).filter((d) => d.key === 'A')[0];
+ok(near(medA.value, 120), '中位数：A 组 100/120/1000 → 120，不被极端值拉高');
+const avgA = aggregate(priceRows, 'g', { type: 'avg', col: '价格' }).filter((d) => d.key === 'A')[0];
+ok(near(avgA.value, 1220 / 3), '同一组平均被 1000 拉高，说明中位数的必要性');
+ok(near(aggregate(priceRows, 'g', { type: 'max', col: '价格' }).filter((d) => d.key === 'A')[0].value, 1000), '最大 = 1000');
+ok(near(aggregate(priceRows, 'g', { type: 'min', col: '价格' }).filter((d) => d.key === 'A')[0].value, 100), '最小 = 100');
+ok(near(median([1, 2, 3, 4]), 2.5) && near(median([5]), 5) && near(median([]), 0), '中位数：偶数取中间均值，单值/空值不报错');
+
+const PROD = { type: 'prod', col: '单价', col2: '销量' };
+const prodRows = [
+  { '商品': 'X', '单价': '20', '销量': '3' },
+  { '商品': 'X', '单价': '20', '销量': '4' },
+  { '商品': 'Y', '单价': '50', '销量': '2' }
+];
+const prodAgg = aggregate(prodRows, '商品', PROD);
+ok(near(prodAgg.filter((d) => d.key === 'X')[0].value, 140), '销售额：X 组 20×3 + 20×4 = 140');
+const prodStats = summaryStats(prodAgg, PROD);
+ok(near(prodStats.value, 240) && prodStats.n === 3, '销售额合计 140 + 100 = 240，样本 3 条');
+
+/* 9. 「其他」合并时，中位数按原始值重算，不能把各组中位数相加 */
+const manyRows = [];
+for (let i = 0; i < 30; i++) manyRows.push({ '类': 'C' + i, '值': String(i + 1) });
+const MED_MANY = { type: 'median', col: '值' };
+const medOther = prepare(aggregate(manyRows, '类', MED_MANY), 'bar', MED_MANY)
+  .items.filter((d) => d.key === '其他')[0];
+const tailMed = median(Array.from({ length: 18 }, (_, i) => i + 1));
+ok(near(medOther.value, tailMed), '「其他」的中位数 = 合并后原始值的中位数 ' + tailMed);
+
 console.log(failures ? '\n数值断言有 ' + failures + ' 项没过' : '\n数值断言全部通过');
 if (failures) process.exitCode = 1;
 """

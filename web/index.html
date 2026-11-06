@@ -248,6 +248,10 @@
     font-size:12px;line-height:1.6;color:#7A5200;background:#FFF8E8;border:1px solid #F0E2BE;border-radius:8px}
   .chart-hint b{font-weight:600}
   .chart-hint .btn{flex:none}
+  .toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(8px);max-width:80vw;
+    padding:9px 16px;border-radius:8px;background:#1E1E1B;color:#fff;font-size:12.5px;line-height:1.5;
+    opacity:0;pointer-events:none;transition:opacity .18s,transform .18s;z-index:120;box-shadow:0 6px 20px rgba(0,0,0,.18)}
+  .toast.on{opacity:1;transform:translateX(-50%) translateY(0)}
 
   /* 关键词命中 */
   .keyword-bar{
@@ -1202,11 +1206,20 @@
 
   function toNumber(v) {
     if (v === null || v === undefined || v === '') return null;
-    if (typeof v === 'number') return v;
-    const text = String(v);
+    if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+    const text = String(v).trim();
     if (/^https?:\/\//i.test(text)) return null;
-    const m = text.replace(/,/g, '').match(/-?\d+(?:\.\d+)?/);
-    return m ? parseFloat(m[0]) : null;
+
+    /* 只认「整串就是一个数」：允许货币符号、千分位、百分号和常见单位后缀。
+       以前是从任意文本里抠第一个数字，"2026-11-01" 会变成 2026、
+       "【2025安赛龙系列】10688YX" 会变成 2025，于是标题和时间列
+       都被当成数值列，指标里冒出「平均 · 标题」「最大 · 时间」这种选项。 */
+    const m = text.match(
+      /^[¥$€£￥]?\s*([-+]?\d{1,3}(?:,\d{3})*(?:\.\d+)?|[-+]?\d+(?:\.\d+)?)\s*(%|元|个|件|台|套|条|人|次|天|小时|分钟|秒|kg|g|ml|l)?$/i
+    );
+    if (!m) return null;
+    const num = parseFloat(m[1].replace(/,/g, ''));
+    return Number.isFinite(num) ? num : null;
   }
 
   function isUrlColumn(rows, col) {
@@ -1245,26 +1258,60 @@
     return text;
   }
 
+  function median(values) {
+    const list = values.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
+    if (!list.length) return 0;
+    const mid = Math.floor(list.length / 2);
+    return list.length % 2 ? list[mid] : (list[mid - 1] + list[mid]) / 2;
+  }
+
+  /* metric.type:
+       count   记录条数
+       sum     同组内多条累加
+       avg     加权平均（单组多条时也是均价）
+       median  中位数，价格这类分布用它比平均更抗极端值
+       max/min 区间上下界
+       prod    两列相乘后累加，例如 单价 × 销量 = 销售额 */
   function aggregate(rows, dim, metric) {
     const map = new Map();
+    const wantMedian = metric.type === 'median';
     for (const row of rows) {
       let raw = row[dim];
       if (raw === null || raw === undefined || raw === '') raw = '(空)';
       const key = bucketKey(raw);
-      const slot = map.get(key) || { key: key, sum: 0, n: 0 };
+      const slot = map.get(key) || {
+        key: key, sum: 0, n: 0, hi: -Infinity, lo: Infinity, vals: wantMedian ? [] : null,
+      };
       if (metric.type === 'count') {
         slot.sum += 1;
         slot.n += 1;
       } else {
-        const num = toNumber(row[metric.col]);
-        if (num !== null) { slot.sum += num; slot.n += 1; }
+        let num = null;
+        if (metric.type === 'prod') {
+          const a = toNumber(row[metric.col]);
+          const b = toNumber(row[metric.col2]);
+          if (a !== null && b !== null) num = a * b;
+        } else {
+          num = toNumber(row[metric.col]);
+        }
+        if (num !== null) {
+          slot.sum += num;
+          slot.n += 1;
+          if (num > slot.hi) slot.hi = num;
+          if (num < slot.lo) slot.lo = num;
+          if (slot.vals) slot.vals.push(num);
+        }
       }
       map.set(key, slot);
     }
 
     let list = [...map.values()].filter((d) => d.n > 0);
     list.forEach((d) => {
-      d.value = metric.type === 'avg' ? (d.n ? d.sum / d.n : 0) : d.sum;
+      if (metric.type === 'avg') d.value = d.n ? d.sum / d.n : 0;
+      else if (metric.type === 'median') d.value = median(d.vals);
+      else if (metric.type === 'max') d.value = d.hi;
+      else if (metric.type === 'min') d.value = d.lo;
+      else d.value = d.sum;
     });
     return list;
   }
@@ -1300,11 +1347,22 @@
     const tail = list.slice(cap);
     const restSum = tail.reduce((s, d) => s + d.sum, 0);
     const restN = tail.reduce((s, d) => s + d.n, 0);
-    /* count / sum 直接相加；avg 必须重新用「总和 ÷ 总条数」，
-       否则「其他」会显示成若干个平均值加起来，是个没有意义的数。 */
-    const rest = metric && metric.type === 'avg'
-      ? (restN ? restSum / restN : 0)
-      : tail.reduce((s, d) => s + d.value, 0);
+    /* count / sum / prod 可以直接相加；avg、median、max、min 必须按原始值合并，
+       否则「其他」会变成若干个平均值/中位数再相加，是个没有意义的数。 */
+    let rest;
+    if (metric && metric.type === 'avg') {
+      rest = restN ? restSum / restN : 0;
+    } else if (metric && metric.type === 'median') {
+      const merged = [];
+      tail.forEach((d) => { if (d.vals) merged.push(...d.vals); });
+      rest = median(merged);
+    } else if (metric && metric.type === 'max') {
+      rest = Math.max(...tail.map((d) => d.value));
+    } else if (metric && metric.type === 'min') {
+      rest = Math.min(...tail.map((d) => d.value));
+    } else {
+      rest = tail.reduce((s, d) => s + d.value, 0);
+    }
     if (rest !== 0) {
       head.push({ key: '其他', value: rest, sum: restSum, n: restN, merged: tail.length });
     }
@@ -1382,11 +1440,17 @@
   function summaryStats(aggregated, metric) {
     const n = aggregated.reduce((s, d) => s + d.n, 0);
     const sum = aggregated.reduce((s, d) => s + d.sum, 0);
-    return {
-      n: n,
-      sum: sum,
-      value: metric.type === 'count' ? n : (metric.type === 'avg' ? (n ? sum / n : 0) : sum),
-    };
+    let value;
+    if (metric.type === 'count') value = n;
+    else if (metric.type === 'avg') value = n ? sum / n : 0;
+    else if (metric.type === 'median') {
+      const all = [];
+      aggregated.forEach((d) => { if (d.vals) all.push(...d.vals); });
+      value = median(all);
+    } else if (metric.type === 'max') value = Math.max(...aggregated.map((d) => d.value));
+    else if (metric.type === 'min') value = Math.min(...aggregated.map((d) => d.value));
+    else value = sum;
+    return { n: n, sum: sum, value: value };
   }
 
   /* 把上下界凑成整齐刻度，避免纵轴出现 8.3、5.5 这种数。
@@ -1579,11 +1643,26 @@
     if (preferred) dimSel.value = preferred;
 
     const nums = data.columns.filter((c) => usable(c) && isNumericColumn(data.rows, c));
-    let opts = '<option value="__count">计数（条数）</option>';
-    nums.forEach((c) => {
-      opts += '<option value="sum:' + esc(c) + '">求和 · ' + esc(c) + '</option>';
-      opts += '<option value="avg:' + esc(c) + '">平均 · ' + esc(c) + '</option>';
-    });
+    let opts = '<optgroup label="数量"><option value="__count">数量 · 记录条数</option></optgroup>';
+    if (nums.length) {
+      let group = '<optgroup label="数值">';
+      nums.forEach((c) => {
+        group += '<option value="avg:' + esc(c) + '">平均 · ' + esc(c) + '</option>';
+        group += '<option value="median:' + esc(c) + '">中位数 · ' + esc(c) + '</option>';
+        group += '<option value="max:' + esc(c) + '">最大 · ' + esc(c) + '</option>';
+        group += '<option value="min:' + esc(c) + '">最小 · ' + esc(c) + '</option>';
+        group += '<option value="sum:' + esc(c) + '">总和 · ' + esc(c) + '</option>';
+      });
+      opts += group + '</optgroup>';
+
+      /* 同时有「单价」和「数量」列时，才谈得上销售额；只有价格就别硬凑 */
+      const priceCol = nums.find((c) => /价格|单价|售价|金额|price/i.test(c));
+      const qtyCol = nums.find((c) => c !== priceCol && /数量|销量|件数|库存|qty|quantity/i.test(c));
+      if (priceCol && qtyCol) {
+        opts += '<optgroup label="业务"><option value="prod:' + esc(priceCol) + ':' + esc(qtyCol) + '">'
+          + '销售额 · ' + esc(priceCol) + ' × ' + esc(qtyCol) + '</option></optgroup>';
+      }
+    }
     metSel.innerHTML = opts;
   }
 
@@ -1603,9 +1682,17 @@
 
     const dim = $(el.dim).value;
     const raw = $(el.metric).value || '__count';
-    const metric = raw === '__count'
-      ? { type: 'count' }
-      : { type: raw.split(':')[0], col: raw.slice(raw.indexOf(':') + 1) };
+    let metric;
+    if (raw === '__count') {
+      metric = { type: 'count' };
+    } else if (raw.indexOf('prod:') === 0) {
+      /* 销售额 = 单价 × 数量，选项值里带两个列名 */
+      const parts = raw.slice(5).split(':');
+      metric = { type: 'prod', col: parts[0], col2: parts[1] || '' };
+    } else {
+      const sep = raw.indexOf(':');
+      metric = { type: raw.slice(0, sep), col: raw.slice(sep + 1) };
+    }
 
     const canvas = $(el.canvas);
     const box = $(el.box);
@@ -1631,12 +1718,19 @@
     }
     setExport(true);
 
-    const label = metric.type === 'count' ? '条数' : (metric.type === 'avg' ? '平均 ' : '合计 ') + metric.col;
+    const metricName = {
+      count: '数量', sum: '总和', avg: '平均', median: '中位数', max: '最大', min: '最小', prod: '销售额',
+    }[metric.type] || '指标';
+    const label = metric.type === 'count' ? '条数'
+      : metric.type === 'prod' ? '销售额' : metricName + ' ' + metric.col;
     const kind = dimensionKind(aggregated);
     const stats = summaryStats(aggregated, metric);
-    const valueLabel = metric.type === 'avg' ? '平均' : '合计';
-    const metricText = metric.type === 'count' ? '计数（条数）'
-      : (metric.type === 'avg' ? '平均' : '求和') + ' · ' + metric.col;
+    const valueLabel = {
+      avg: '平均', median: '中位数', max: '最大', min: '最小',
+    }[metric.type] || '合计';
+    const metricText = metric.type === 'count' ? '数量（条数）'
+      : metric.type === 'prod' ? '销售额 · ' + metric.col + ' × ' + metric.col2
+        : metricName + ' · ' + metric.col;
     const kindText = { time: '时间序列', category: '分类', single: '只有 1 类' }[kind] || '';
     const missing = metric.type === 'count' ? 0 : data.rows.length - stats.n;
 
@@ -1651,19 +1745,24 @@
       + (missing > 0 ? '<span data-sum="缺数值"><b>缺数值</b> ' + missing + ' 条</span>' : '')
       + '</div>';
 
-    let hint = '';
+    const hints = [];
     if (kind === 'category' && state.chartType === 'line') {
-      hint = '<div class="chart-hint"><span>「' + esc(dim) + '」是<b>分类维度</b>，折线把不同类按数值高低连起来，容易被误读成趋势；看排行，用柱状图更准确。</span>'
-        + '<button class="btn ghost small" data-switch="bar">改用柱状图</button></div>';
+      hints.push('<span>「' + esc(dim) + '」是<b>分类维度</b>，折线把不同类按数值高低连起来，容易被误读成趋势；看排行，用柱状图更准确。</span>'
+        + '<button class="btn ghost small" data-switch="bar">改用柱状图</button>');
     } else if (kind === 'time' && state.chartType === 'bar') {
-      hint = '<div class="chart-hint"><span>「' + esc(dim) + '」是时间序列，<b>折线更能看出走势</b>；柱状图更适合看单日数量。</span>'
-        + '<button class="btn ghost small" data-switch="line">改用折线图</button></div>';
+      hints.push('<span>「' + esc(dim) + '」是时间序列，<b>折线更能看出走势</b>；柱状图更适合看单日数量。</span>'
+        + '<button class="btn ghost small" data-switch="line">改用折线图</button>');
     } else if (kind === 'time' && state.chartType === 'pie') {
-      hint = '<div class="chart-hint"><span>时间维度做占比意义有限（每个日期各占一块），<b>看走势用折线</b>更直接。</span>'
-        + '<button class="btn ghost small" data-switch="line">改用折线图</button></div>';
+      hints.push('<span>时间维度做占比意义有限（每个日期各占一块），<b>看走势用折线</b>更直接。</span>'
+        + '<button class="btn ghost small" data-switch="line">改用折线图</button>');
     } else if (kind === 'single') {
-      hint = '<div class="chart-hint"><span>这一列只有 1 个分类，图上只有单个点/柱；换个维度，或直接看上面的合计。</span></div>';
+      hints.push('<span>这一列只有 1 个分类，图上只有单个点/柱；换个维度，或直接看上面的合计。</span>');
     }
+    /* 每个分类平均只有 1 条时，「总和」只是把原值抄一遍再相加，没有汇总多条的意义 */
+    if (metric.type === 'sum' && kind !== 'time' && stats.n <= aggregated.length) {
+      hints.push('<span>每个分类平均只有 1 条记录，「总和」等于这些值直接相加，没有汇总多条的意义；比价格水平用<b>平均 / 中位数</b>，比数量用<b>数量</b>。</span>');
+    }
+    const hint = hints.map((h) => '<div class="chart-hint">' + h + '</div>').join('');
 
     const notes = result.notes.length
       ? '<div class="chart-notes" style="font-size:11.5px;color:#BA7517;margin-top:2px">' + esc(result.notes.join(' · ')) + '</div>'
@@ -1695,6 +1794,54 @@
       URL.revokeObjectURL(url);
       a.remove();
     }, 1500);
+  }
+
+  let toastTimer = null;
+  function toast(msg) {
+    let el = $('toast');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'toast';
+      el.className = 'toast';
+      document.body.appendChild(el);
+    }
+    el.textContent = msg;
+    el.classList.add('on');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('on'), 3200);
+  }
+
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error('读取图片数据失败'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  /* 桌面壳（WebView2）里 `<a download>` 经常被宿主直接忽略，点了没文件；
+     所以在壳里改为交给后端落盘到 out/，浏览器里仍走正常下载。 */
+  async function saveBlob(blob, filename) {
+    if (typeof window.pywebview === 'undefined') {
+      downloadBlob(blob, filename);
+      toast('已开始下载 ' + filename);
+      return;
+    }
+    try {
+      const dataUrl = await blobToDataUrl(blob);
+      const res = await fetch(API + '/api/export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: filename, data: dataUrl }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || '保存失败');
+      toast('已保存到 ' + data.path);
+    } catch (err) {
+      toast('保存失败：' + err.message + '，已尝试直接下载');
+      downloadBlob(blob, filename);
+    }
   }
 
   function currentSvg() {
@@ -1759,7 +1906,7 @@
     const source = new XMLSerializer().serializeToString(built.clone);
 
     if (format === 'svg') {
-      downloadBlob(new Blob([source], { type: 'image/svg+xml;charset=utf-8' }), exportName('svg'));
+      saveBlob(new Blob([source], { type: 'image/svg+xml;charset=utf-8' }), exportName('svg'));
       return;
     }
 
@@ -1776,7 +1923,8 @@
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
       URL.revokeObjectURL(url);
       canvas.toBlob(function (blob) {
-        if (blob) downloadBlob(blob, exportName('png'));
+        if (blob) saveBlob(blob, exportName('png'));
+        else toast('导出失败：画布没有内容，换个图表再试');
       }, 'image/png');
     };
     img.onerror = function () {

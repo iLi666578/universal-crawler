@@ -8,8 +8,10 @@
 
 from __future__ import annotations
 
+import base64
 import glob
 import os
+import re
 import threading
 import time
 import uuid
@@ -437,6 +439,48 @@ def download_csv(job_id: str) -> FileResponse:
     if not os.path.exists(path):
         raise HTTPException(status_code=404, detail="文件已被移动或删除")
     return FileResponse(path, media_type="text/csv", filename=os.path.basename(path))
+
+
+class ExportPayload(BaseModel):
+    name: str = Field(default="chart.png", max_length=160)
+    data: str = Field(max_length=40_000_000)
+
+
+@app.post("/api/export")
+def save_export(payload: ExportPayload) -> dict:
+    """把前端画好的图存到 out/，返回实际路径。
+
+    为什么不直接用浏览器的 `<a download>`：桌面版套的是 WebView2，
+    宿主对 Blob 下载经常不弹框也不落盘，按钮点下去像没反应。
+    统一存到 out/ 再由界面报路径，两种宿主都可靠。
+    """
+    raw = payload.data.strip()
+    mime = ""
+    if raw.startswith("data:"):
+        head, _, raw = raw.partition(",")
+        hit = re.search(r"data:([\w/+.-]+)", head)
+        mime = hit.group(1) if hit else ""
+
+    ext = ".svg" if "svg" in mime else ".png"
+    name = os.path.basename(payload.name or "chart")
+    name = re.sub(r'[\\/:*?"<>|\r\n]', "_", name).strip() or "chart"
+    if os.path.splitext(name)[1].lower() not in (".png", ".svg"):
+        name += ext
+
+    try:
+        blob = base64.b64decode(raw, validate=True)
+    except Exception:
+        raise HTTPException(status_code=400, detail="图片数据不合法，请重试")
+    if not blob:
+        raise HTTPException(status_code=400, detail="图片数据为空")
+    if len(blob) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="图片超过 20 MB，换个尺寸再导出")
+
+    os.makedirs(OUT_DIR, exist_ok=True)
+    path = os.path.join(OUT_DIR, name)
+    with open(path, "wb") as fh:
+        fh.write(blob)
+    return {"ok": True, "path": "out/" + name, "size": len(blob)}
 
 
 if __name__ == "__main__":
