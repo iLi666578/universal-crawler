@@ -1435,6 +1435,27 @@
     return 'category';
   }
 
+  /* 极值要能追溯到具体条目：只知道「最高 920」没用，得知道是哪个商品 */
+  function extremeOf(rows, col, wantMax) {
+    let best = null;
+    let bestVal = null;
+    for (const row of rows) {
+      const v = toNumber(row[col]);
+      if (v === null) continue;
+      if (bestVal === null || (wantMax ? v > bestVal : v < bestVal)) {
+        best = row;
+        bestVal = v;
+      }
+    }
+    return best ? { row: best, value: bestVal } : null;
+  }
+
+  /* 找一列能代表"这条是什么"：非 URL、非数值，通常就是标题/名称 */
+  function nameColumn(columns, rows) {
+    return columns.find((c) => String(c).indexOf('命中') !== 0 && c !== '原文'
+      && !isUrlColumn(rows, c) && !isNumericColumn(rows, c));
+  }
+
   /* 图上方那一行数字：求和就是合计、平均是加权平均、计数是总条数。
      用户问"求和怎么是多档折线"，本质是图上从来没把合计写出来过。 */
   function summaryStats(aggregated, metric) {
@@ -1736,6 +1757,25 @@
 
     /* 图上先给结论：维度是什么类型、指标怎么算、合计多少、用了多少条样本。
        用户问"求和怎么是多档折线"，就是因为以前图上从来没写过合计。 */
+    /* 选「最大 / 最小」时，把对应的商品名（和链接）也写出来，
+       否则只看到一个 920，不知道是哪个商品 */
+    let extreme = '';
+    if (metric.type === 'max' || metric.type === 'min') {
+      const hit = extremeOf(data.rows, metric.col, metric.type === 'max');
+      const nameCol = nameColumn(data.columns, data.rows);
+      if (hit && nameCol) {
+        const tag = metric.type === 'max' ? '最高' : '最低';
+        const name = trunc(String(hit.row[nameCol] || ''), 28);
+        const linkCol = data.columns.find(
+          (c) => /链接|url|link/i.test(String(c)) && isUrlColumn(data.rows, c)
+        );
+        const link = linkCol ? String(hit.row[linkCol] || '') : '';
+        extreme = '<span data-sum="' + tag + '"><b>' + tag + '</b> ' + esc(name)
+          + (link ? ' <a href="' + esc(link) + '" target="_blank" rel="noopener">打开</a>' : '')
+          + '</span>';
+      }
+    }
+
     const summary = '<div class="chart-summary">'
       + '<span data-sum="维度"><b>维度</b> ' + esc(dim) + ' · ' + kindText
       + (aggregated.length > 1 ? '（' + aggregated.length + ' 类）' : '') + '</span>'
@@ -1743,6 +1783,7 @@
       + '<span data-sum="' + valueLabel + '"><b>' + valueLabel + '</b> ' + fmt(stats.value) + '</span>'
       + '<span data-sum="样本"><b>样本</b> ' + stats.n + ' 条</span>'
       + (missing > 0 ? '<span data-sum="缺数值"><b>缺数值</b> ' + missing + ' 条</span>' : '')
+      + extreme
       + '</div>';
 
     const hints = [];
@@ -1873,7 +1914,12 @@
     const el = ELS[state.mode];
     const sumBox = el ? $(el.canvas).querySelector('.chart-summary') : null;
     const parts = sumBox
-      ? [...sumBox.querySelectorAll('[data-sum]')].map((s) => s.textContent.trim().replace(/\s+/g, ' '))
+      ? [...sumBox.querySelectorAll('[data-sum]')].map((s) => {
+        /* 「打开」这种操作链接不该出现在导出的静态图里 */
+        const copy = s.cloneNode(true);
+        copy.querySelectorAll('a').forEach((a) => a.remove());
+        return copy.textContent.trim().replace(/\s+/g, ' ');
+      })
       : [];
     if (parts.length) {
       const label = document.createElementNS(SVG_NS, 'text');

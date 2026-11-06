@@ -295,6 +295,18 @@ const medOther = prepare(aggregate(manyRows, '类', MED_MANY), 'bar', MED_MANY)
 const tailMed = median(Array.from({ length: 18 }, (_, i) => i + 1));
 ok(near(medOther.value, tailMed), '「其他」的中位数 = 合并后原始值的中位数 ' + tailMed);
 
+/* 10. 最大/最小价格要能追溯到具体商品 */
+const extRows = [
+  { '标题': '【2025安赛龙系列】10688YX 男款运动POLO衫', '价格': '¥ 920', '链接': 'https://example.com/a' },
+  { '标题': '【2025安赛龙系列】AC810YX 运动护腕', '价格': '¥ 80', '链接': 'https://example.com/b' }
+];
+const extMax = extremeOf(extRows, '价格', true);
+const extMin = extremeOf(extRows, '价格', false);
+ok(extMax.value === 920 && extMax.row['标题'].indexOf('10688YX') >= 0, '最大值能找到对应商品');
+ok(extMin.value === 80 && extMin.row['标题'].indexOf('AC810YX') >= 0, '最小值能找到对应商品');
+ok(nameColumn(['标题', '链接', '价格'], extRows) === '标题', '名称列选标题，不选链接或价格');
+ok(nameColumn(['链接', '价格'], extRows) === undefined, '只有链接和数值时不硬选名称列');
+
 console.log(failures ? '\n数值断言有 ' + failures + ' 项没过' : '\n数值断言全部通过');
 if (failures) process.exitCode = 1;
 """
