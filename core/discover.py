@@ -382,16 +382,31 @@ def stable_selector(items: list, probe, node) -> str | None:
 
 
 def _pick_title_node(item):
-    scored: list[tuple[float, Any]] = []
+    """优先级：语义 class（title/name）> 标题标签 > 链接。
 
+    淘宝商品卡整个卡片就是一个 `<a>`，它把标题、价格、店铺全包在里面。
+    以前按"文本最长"选，选中了这个 `<a>`，于是标题变成
+    「半身裙 ¥ 79.00 某某旗舰店」。类名里写着 title 的节点才是标题本身。
+    同名的常有父子两层（title / title-text），取更深、文本更短的那个。
+    """
+    strong: list[tuple[int, int, Any]] = []
+    for node in item.find_all(True):
+        marker = " ".join(_classes(node)).lower()
+        if not any(word in marker for word in ("title", "name", "head", "subject")):
+            continue
+        text = _text(node)
+        if len(text) < 4:
+            continue
+        depth = len(list(node.parents))
+        strong.append((depth, -len(text), node))
+    if strong:
+        return max(strong, key=lambda pair: (pair[0], pair[1]))[2]
+
+    scored: list[tuple[float, Any]] = []
     for tag in item.find_all(["h1", "h2", "h3", "h4", "h5", "h6"]):
         scored.append((len(_text(tag)) + 8, tag))
     for anchor in item.find_all("a"):
         scored.append((len(_text(anchor)), anchor))
-    for node in item.find_all(True):
-        marker = " ".join(_classes(node)).lower()
-        if any(word in marker for word in ("title", "name", "head", "subject")):
-            scored.append((len(_text(node)) + 4, node))
 
     scored = [(score, node) for score, node in scored if len(_text(node)) >= 4]
     if not scored:
@@ -405,6 +420,26 @@ def _leaf_with(item, pattern: re.Pattern, max_len: int):
             continue
         value = _text(node)
         if value and len(value) <= max_len and pattern.search(value):
+            return node
+    return None
+
+
+def _pick_price_node(item):
+    """找价格所在的节点。
+
+    有的站把价格拆成 `<span>¥</span><span>79.00</span>`，两个叶子单独看都不像价格
+    （一个没数字、一个没货币符号），得往上取那个 class 里带 price 的容器。
+    """
+    leaf = _leaf_with(item, PRICE_RE, 30)
+    if leaf is not None:
+        return leaf
+
+    for node in item.find_all(True):
+        marker = " ".join(_classes(node)).lower()
+        if not any(word in marker for word in ("price", "amount", "cost", "money", "fee")):
+            continue
+        text = _text(node)
+        if text and len(text) <= 24 and PRICE_RE.search(text):
             return node
     return None
 
@@ -472,6 +507,25 @@ def _build(soup, score: float, parent, group: list, url: str) -> dict:
     if not items_sel:
         return {"ok": False, "reason": "找到了列表，但没法写成稳定的选择器", "score": score}
 
+    # 选择器必须真的命中原组里的多数节点。组里有 5 个、选择器只命中 1 个，
+    # 说明它指到了别处——京东热卖页的页脚就是这么"识别成功"的：
+    # 报 5 条、实际只抽到一行「常见问题」。
+    #
+    # 只查下界不查上界：命中数比候选组多，常常是"同一批列表散在多个区块里"
+    # （IT之家 12 条一组，选择器跨 ul 命中几十条），那是好事。
+    # 真正该防的是命中太少，不是多。
+    try:
+        matched = len(soup.select(items_sel))
+    except Exception:
+        matched = 0
+    if matched < max(3, len(group) * 0.5):
+        return {
+            "ok": False,
+            "reason": "找到了列表，但生成的 CSS 选择器命不中那些节点",
+            "score": round(score, 3),
+            "items_selector": items_sel,
+        }
+
     probe = _probe_item(group)
     fields: dict[str, dict] = {}
 
@@ -480,6 +534,10 @@ def _build(soup, score: float, parent, group: list, url: str) -> dict:
             return
         selector = stable_selector(group, probe, node)
         if not selector:
+            return
+        # 选择器和「标题」撞车，说明它抓的还是标题本身：新浪那条时间列一度
+        # 整列等于标题，因为日期正则恰好命中了标题节点。宁可少一列，别给假数据。
+        if name != "标题" and name != "链接" and selector == fields.get("标题", {}).get("sel"):
             return
         spec = {"sel": selector, "attr": attr}
         if absolute:
@@ -499,7 +557,7 @@ def _build(soup, score: float, parent, group: list, url: str) -> dict:
         register("链接", link_node, "href", absolute=True)
 
     register("时间", _leaf_with(probe, DATE_RE, 40), "text")
-    register("价格", _leaf_with(probe, PRICE_RE, 30), "text")
+    register("价格", _pick_price_node(probe), "text")
 
     image_node, image_attr = _pick_image_node(probe)
     if image_node is not None:
@@ -561,24 +619,104 @@ def _quality(config: dict, soup, sample: int = 12) -> tuple[float, int]:
     return filled / min(len(nodes), sample), len(nodes)
 
 
-def _rank(quality: float, rows: int) -> float:
-    """综合评分：既要填得满，也要条数够多。
+def _rank(quality: float, rows: int, fields: int = 4) -> float:
+    """综合评分：既要填得满，也要条数够多，还要看抽出来的东西够不够"像内容"。
 
     之前的写法把条数封顶在 30，结果「110 条、标题填满 92%」输给了
     「30 条的侧栏、标题填满 100%」。条数本身是极强的信号——正文列表
     动辄几十上百条，侧栏榜单通常不超过 10 条，不该被质量差 0.08 抹平。
+
+    但条数也会骗人：淘宝首页那 149 条「分类链接」就是典型——每条都有文字
+    和链接，质量 1.0、条数碾压，于是压过了下面真正的 60 个商品卡。
+    所以再加一项「字段丰富度」：只能抽出标题+链接的，多半是导航菜单；
+    还能抽出价格、时间、图片的，才是内容。
     """
     count_factor = 0.6 + 0.4 * min(rows, 60) / 60
-    return quality * count_factor
+    richness = 0.88 if fields <= 2 else (0.96 if fields == 3 else 1.0)
+    return quality * count_factor * richness
+
+
+def _embedded_result(embedded: dict, soup, url: str, name: str = "") -> dict:
+    """把内嵌 JSON 的识别结果整理成和 DOM 识别一致的形状。"""
+    from . import embedded as embedded_mod
+
+    mapping = embedded["mapping"]
+    columns = embedded_mod.columns_of(mapping)
+    fields = {name_: {"embedded": mapping[name_]} for name_ in columns}
+    return {
+        "ok": True,
+        "source": "embedded",
+        "score": embedded["score"],
+        "quality": 1.0,
+        "rows_total": embedded["count"],
+        "rank": embedded["score"],
+        "count": embedded["count"],
+        "items_selector": embedded["path"] or "内嵌 JSON",
+        "fields": fields,
+        "embedded": {
+            "mapping": mapping,
+            "records": embedded["records"],
+            "path": embedded["path"],
+        },
+        "config": {
+            "name": name or (_guess_name(soup, url) if soup is not None else url[:60]),
+            "source": {"type": "embedded", "url": url, "items": embedded["path"]},
+            "key": "编号" if "编号" in mapping else columns[0],
+            "fields": fields,
+        },
+    }
+
+
+def embedded_result(embedded: dict, url: str, name: str = "") -> dict:
+    """给 universal 用：数据来自外链 js / 接口时没有 soup，也走同一套结果结构。"""
+    return _embedded_result(embedded, None, url, name)
+
+
+def _prefer_embedded(dom: dict | None, embedded: dict | None) -> bool:
+    """内嵌 JSON 和 DOM 识别都有结果时，用哪个。
+
+    DOM 识别是主力（适用面最广），只有三种情况让位：
+
+    1. 压根没识别出 DOM 列表；
+    2. 识别到了但抽出来不到 3 条（页脚、导航这种"重复结构"）；
+    3. DOM 列表一条价格都认不出来，而内嵌 JSON 里有，且条数不比 DOM 少——
+       商城卡片的价格常是 CSS 拼出来的，DOM 里根本没有「价格」这一列，
+       而页脚导航恰好"结构重复、有链接、文字够长"，最容易被当成商品列表。
+    """
+    if not embedded:
+        return False
+    if not dom or not dom.get("ok"):
+        return True
+    if (dom.get("rows_total") or 0) < 3:
+        return True
+    if (
+        "价格" in embedded["mapping"]
+        and "价格" not in (dom.get("fields") or {})
+        and embedded["count"] >= (dom.get("rows_total") or 0)
+    ):
+        return True
+    return False
 
 
 def discover(html: str, url: str, debug: bool = False) -> dict:
+    from .embedded import pick as pick_embedded
+
+    try:
+        embedded = pick_embedded(html)
+    except Exception:  # 内嵌数据识别失败不该拖垮整条链路
+        embedded = None
+
     soup = BeautifulSoup(html, "lxml")
     for tag in soup(["script", "style", "noscript", "template"]):
         tag.decompose()
 
     candidates = top_groups(soup, limit=4)
     if not candidates:
+        if embedded:
+            result = _embedded_result(embedded, soup, url)
+            if debug:
+                result["candidates"] = []
+            return result
         return {"ok": False, "reason": "没有在页面里找到重复结构，可能整页都是脚本渲染", "score": 0.0}
 
     attempts = []
@@ -588,11 +726,17 @@ def discover(html: str, url: str, debug: bool = False) -> dict:
             quality, rows = _quality(result["config"], soup)
             result["quality"] = round(quality, 3)
             result["rows_total"] = rows
-            result["rank"] = round(_rank(quality, rows), 3)
+            result["rank"] = round(_rank(quality, rows, len(result["fields"])), 3)
         attempts.append(result)
 
     usable = [item for item in attempts if item.get("ok")]
     if not usable:
+        if embedded:
+            result = _embedded_result(embedded, soup, url)
+            if debug:
+                result["candidates"] = _candidate_summary(candidates)
+                result["dom"] = attempts[0]
+            return result
         first = attempts[0]
         if debug:
             first["candidates"] = _candidate_summary(candidates)
@@ -601,6 +745,18 @@ def discover(html: str, url: str, debug: bool = False) -> dict:
     usable.sort(key=lambda item: (item["rank"], item["score"]), reverse=True)
     best = usable[0]
 
+    # 价格是很强的「这是商品列表」信号。148 条分类菜单和十几个带价格的商品卡摆在一起，
+    # 用户要的是后者。只在当前最优很"贫瘠"（只有标题+链接）时才切换，
+    # 免得把新闻正文让给侧栏的带货榜。
+    if set(best["fields"]) <= {"标题", "链接"}:
+        richer = [
+            item for item in usable
+            if "价格" in item["fields"] and (item.get("rows_total") or 0) >= 10
+        ]
+        if richer:
+            richer.sort(key=lambda item: (item.get("rows_total") or 0, item["score"]), reverse=True)
+            best = richer[0]
+
     if best["quality"] < 0.5:
         best = {
             "ok": False,
@@ -608,6 +764,13 @@ def discover(html: str, url: str, debug: bool = False) -> dict:
             "score": best["score"],
             "items_selector": best["items_selector"],
         }
+
+    if _prefer_embedded(best, embedded):
+        result = _embedded_result(embedded, soup, url)
+        if debug:
+            result["candidates"] = _candidate_summary(candidates)
+            result["dom"] = best
+        return result
 
     if debug:
         best["candidates"] = _candidate_summary(candidates)
@@ -622,6 +785,38 @@ def discover(html: str, url: str, debug: bool = False) -> dict:
             for item in attempts
         ]
     return best
+
+
+def draft_from_config(config: dict, method: str) -> dict:
+    """把识别结果整理成"能直接落成 yaml"的草稿。
+
+    内嵌 JSON 的字段是 {"embedded": key}，写成适配器要转成 jsonpath 的 {"path": key}；
+    需要渲染的页面记下 render: true，否则存下来的适配器直连只能拿到空壳。
+    """
+    source = dict(config.get("source") or {})
+    kind = source.get("type") or "html"
+    fields: dict[str, dict] = {}
+    for name, spec in (config.get("fields") or {}).items():
+        if "embedded" in spec:
+            fields[name] = {"path": spec["embedded"]}
+        else:
+            fields[name] = {k: v for k, v in spec.items() if k != "embedded"}
+        # 时间列标上类型：接口常给 10/13 位时间戳，不标的话 yaml 里会存成裸数字
+        if name in ("时间", "日期") and "template" not in fields[name]:
+            fields[name]["type"] = "datetime"
+        # 链接和图片要补成绝对地址（内嵌 JSON 里常是 /path 或 jfs/xxx.jpg）
+        if name in ("链接", "图片") and "template" not in fields[name]:
+            fields[name]["absolute"] = True
+    return {
+        "name": (config.get("name") or "未命名站点")[:60],
+        "url": source.get("url") or "",
+        "kind": kind,
+        "items": source.get("items") or "",
+        "base_url": source.get("base_url") or source.get("url") or "",
+        "key": config.get("key") or "",
+        "fields": fields,
+        "render": method == "browser" and kind not in ("js", "embedded"),
+    }
 
 
 def _candidate_summary(candidates) -> list[dict]:

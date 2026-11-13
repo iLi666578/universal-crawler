@@ -33,6 +33,8 @@ from core.images import (
 )
 from core.keyword import HIT_COLUMNS, annotate, parse_keywords, public_row
 from core.paths import ADAPTER_DIR, OUT_DIR, WEB_DIR, ensure_user_files
+import re as _re
+import yaml as _yaml
 from core.runner import run as run_crawl
 from core.session import (
     clear_session,
@@ -43,6 +45,7 @@ from core.session import (
     storage_report,
 )
 from core.storage import CsvSink
+from core.discover import draft_from_config
 from core.universal import crawl as crawl_url
 
 ensure_user_files()
@@ -80,6 +83,7 @@ class RunRequest(BaseModel):
     dedupe: bool = True
     images: bool = False
     image_limit: int | None = Field(default=None, ge=1, le=600)
+    budget_per_hour: int = Field(default=600, ge=1, le=100000)
 
 
 class DiscoverRequest(BaseModel):
@@ -89,6 +93,7 @@ class DiscoverRequest(BaseModel):
     visible: bool = False
     images: bool = False
     image_limit: int | None = Field(default=None, ge=1, le=600)
+    budget_per_hour: int = Field(default=600, ge=1, le=100000)
 
 
 class LoginRequest(BaseModel):
@@ -181,6 +186,7 @@ def _worker(job_id: str, path: str, req: RunRequest) -> None:
             quiet=True,
             on_progress=hook,
             collect=True,
+            budget_per_hour=req.budget_per_hour,
         )
         job["rows"] = result.pop("rows", [])
         job["parsed_rows"] = result.pop("parsed_rows", [])
@@ -269,6 +275,108 @@ def list_adapters() -> dict:
     return {"adapters": _scan_adapters()}
 
 
+class AdapterDraft(BaseModel):
+    name: str
+    url: str
+    kind: str = "html"
+    items: str = ""
+    base_url: str = ""
+    key: str = ""
+    fields: dict[str, dict] = {}
+    render: bool = False
+
+
+def _safe_adapter_name(host: str) -> str:
+    stem = _re.sub(r"[^a-z0-9._-]+", "-", (host or "site").lower()).strip("-._") or "site"
+    candidate = f"{stem}.yaml"
+    index = 2
+    while os.path.exists(os.path.join(ADAPTER_DIR, candidate)):
+        candidate = f"{stem}-{index}.yaml"
+        index += 1
+    return candidate
+
+
+@app.post("/api/adapters")
+def save_adapter(draft: AdapterDraft) -> dict:
+    """把一次通用抓取的结果固化成 yaml，下次直接按配置跑，不用再猜。"""
+    from urllib.parse import urlparse
+
+    if not draft.url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="source.url 必须是完整地址")
+    if draft.kind not in ("html", "json", "embedded", "js"):
+        raise HTTPException(status_code=400, detail=f"不认识的来源类型：{draft.kind}")
+    if not draft.fields:
+        raise HTTPException(status_code=400, detail="没有字段，存成适配器也没法用")
+
+    for name, spec in draft.fields.items():
+        if not isinstance(spec, dict):
+            raise HTTPException(status_code=400, detail=f"字段「{name}」的规则不是对象")
+        if draft.kind == "html":
+            if not spec.get("sel"):
+                raise HTTPException(status_code=400, detail=f"字段「{name}」缺少选择器")
+        elif not spec.get("path"):
+            raise HTTPException(status_code=400, detail=f"字段「{name}」缺少 path")
+
+    source = {"type": draft.kind, "url": draft.url, "items": draft.items}
+    if draft.base_url:
+        source["base_url"] = draft.base_url
+    if draft.render:
+        source["render"] = True
+
+    cfg = {
+        "name": draft.name or "未命名站点",
+        "source": source,
+        "key": draft.key or next(iter(draft.fields), ""),
+        "fields": draft.fields,
+    }
+
+    filename = _safe_adapter_name(urlparse(draft.url).netloc)
+    path = os.path.join(ADAPTER_DIR, filename)
+    os.makedirs(ADAPTER_DIR, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("# 由「通用抓取」保存，" + time.strftime("%Y-%m-%d %H:%M") + "\n")
+        fh.write("# 站点改版后选择器可能要跟着改；改坏了删掉重存一份即可\n")
+        _yaml.safe_dump(cfg, fh, allow_unicode=True, sort_keys=False, width=100)
+
+    # 立刻回读校验：写坏的 yaml 不该等到下次运行时才暴露
+    try:
+        Adapter.load(path)
+    except Exception as exc:
+        os.remove(path)
+        raise HTTPException(status_code=400, detail=f"存出来的配置跑不起来：{exc}") from exc
+
+    return {"ok": True, "file": filename, "name": cfg["name"], "kind": draft.kind}
+
+
+def _adapter_path(filename: str) -> str:
+    """把文件名交给 core 校验，再翻译成 HTTP 错误。"""
+    from core.adapter import resolve_adapter_file
+
+    try:
+        return resolve_adapter_file(filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/adapters/{filename}")
+def delete_adapter(filename: str) -> dict:
+    """删掉一个适配器。
+
+    「存为适配器」是按结果一键落盘的，很容易手滑点错；不给删除入口的话，
+    错的文件会一直挂在侧栏，还会在重名时把后面的存成 -2、-3。
+    只删配置本身，抓到的 CSV 和图片不动。
+    """
+    path = _adapter_path(filename)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail=f"没有这个适配器：{filename}")
+    try:
+        os.remove(path)
+    except OSError as exc:
+        # 被别的程序占着（编辑器、杀毒扫描）时说清楚，别返回一个干巴巴的 500
+        raise HTTPException(status_code=400, detail=f"删不掉：{exc.strerror or exc}") from exc
+    return {"ok": True, "file": os.path.basename(path), "remaining": len(_scan_adapters())}
+
+
 @app.post("/api/jobs")
 def create_job(req: RunRequest) -> dict:
     path = _adapter_path(req.adapter)
@@ -304,6 +412,7 @@ def _universal_worker(job_id: str, req: DiscoverRequest) -> None:
             render=req.render,
             visible=req.visible,
             on_progress=hook,
+            budget_per_hour=req.budget_per_hour,
         )
 
         if not result.get("ok"):
@@ -339,6 +448,13 @@ def _universal_worker(job_id: str, req: DiscoverRequest) -> None:
             "stopped_reason": result.get("stopped_reason"),
             "out": out_path if rows else None,
             "elapsed": round(time.time() - job["started_at"], 2),
+            # 这一次用了多少次请求：批量抓时这是判断"会不会被限流"的唯一依据
+            "budget": result.get("budget") or {},
+            # 论坛接口那种"摊平后的行"没法用现有 jsonpath 表达，先不给草稿：
+            # 存下来也跑不通，不如让按钮直接禁用
+            "adapter_draft": draft_from_config(result["config"], result.get("method", "http"))
+            if result.get("adapter_savable", True) else None,
+            "adapter_note": result.get("adapter_note") or "",
         }
 
         # 图片目录和 CSV 同名，用户能直接对上"这份表配的是哪批图"

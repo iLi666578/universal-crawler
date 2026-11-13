@@ -54,6 +54,14 @@ def _session(url: str, profile_dir: str, headed: bool, launch_timeout: float = 1
                      "--disable-background-networking"]
 
     flags = 0 if headed else getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    # 上次被强杀时会留下一个 DevToolsActivePort，里面是**已经死掉**的端口。
+    # _wait_port 一看到文件就返回，于是连上去立刻失败——表现为"浏览器起不来"。
+    try:
+        os.remove(os.path.join(profile_dir, DEVTOOLS_FILE))
+    except OSError:
+        pass
+
     try:
         proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 creationflags=flags)
@@ -183,22 +191,82 @@ _ADVANCE_JS = """
     return false;
   };
 
-  const nodes = Array.from(document.querySelectorAll('a,button,[role=button]'));
-  for (const n of nodes) {
+  const usable = (n) => {
     const t = (n.textContent || '').trim();
-    if (!t || t.length > 12) continue;
-    if (n.disabled || n.getAttribute('aria-disabled') === 'true') continue;
+    if (!t || t.length > 12) return false;
+    if (n.disabled || n.getAttribute('aria-disabled') === 'true') return false;
     const low = t.toLowerCase();
-    if (!words.some(w => low.includes(w))) continue;
-    if (!hinted(n)) continue;
+    if (!words.some(w => low.includes(w))) return false;
+    return hinted(n);
+  };
+
+  const click = (n) => {
     n.click();
-    return 'click:' + t;
+    return 'click:' + (n.textContent || '').trim();
+  };
+
+  for (const n of document.querySelectorAll('a,button,[role=button]')) {
+    if (usable(n)) return click(n);
+  }
+
+  // 分页控件常常是自家写的 <div>/<span>，上面那轮一个都匹配不到。
+  // 这里才放宽标签，但仍要求「文字很短 + 子元素很少 + 容器像分页」，
+  // 免得一冲动点到整块卡片的容器上。
+  for (const n of document.querySelectorAll('div,span,li,i')) {
+    if (n.children.length > 3) continue;
+    if (usable(n)) return click(n);
   }
 
   window.scrollTo(0, document.body.scrollHeight);
   return 'scroll';
 })()
 """ % json.dumps(list(NEXT_WORDS), ensure_ascii=False)
+
+
+# 在页面里挂一个抓包钩子。SSR 站点首屏数据写在 <script> 里，后面几页
+# 由 XHR 拉——点一下按钮，把这个响应截下来，比再解析一遍渲染后的 DOM 干净：
+# 渲染后的标题常是整张卡片（标题 + 价格 + 店铺）拼起来的一坨。
+_CAPTURE_JS = """
+(() => {
+  if (window.__caught) return 'already';
+  window.__caught = [];
+  const push = (url, text) => {
+    if (!text) return;
+    const t = text.trim();
+    if (!(t.startsWith('{') || t.startsWith('['))) return;
+    window.__caught.push({url: String(url), body: t.slice(0, 3000000)});
+  };
+  const of = window.fetch;
+  if (of) {
+    window.fetch = function(...args) {
+      return of.apply(this, args).then(r => {
+        try { r.clone().text().then(t => push(r.url, t)).catch(() => {}); } catch (e) {}
+        return r;
+      });
+    };
+  }
+  const oo = XMLHttpRequest.prototype.open;
+  const os = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function(m, u, ...rest) {
+    this.__u = u;
+    return oo.call(this, m, u, ...rest);
+  };
+  XMLHttpRequest.prototype.send = function(...args) {
+    this.addEventListener('load', () => {
+      try {
+        if (!this.responseType || this.responseType === 'text') push(this.__u, this.responseText);
+      } catch (e) {}
+    });
+    return os.apply(this, args);
+  };
+  return 'ok';
+})()
+"""
+
+CAUGHT_LEN = "window.__caught ? window.__caught.length : 0"
+
+# 翻页接口拒绝时退多久。十几秒是实测"能缓过来"的量级，再长就属于等封禁解除了。
+COOLDOWN_SECONDS = 15.0
 
 
 def _wait_growth(ws, before, expr: str, timeout: float = 10.0, strict: bool = False) -> bool:
@@ -285,3 +353,122 @@ def grab_paged(
             snapshots.append(html)
 
     return snapshots
+
+
+def _collect(ws, start: int, accept, wait: float) -> tuple[list[str], bool]:
+    """收下 start 之后新抓到的响应，只留 accept 认可的。
+
+    返回 (认可的响应, 是否收到过响应)。第二项用来区分两种失败：
+    「站点回了，但不是数据」（再点一次也没用）和「压根没发请求」
+    （可能点空了，值得重试）。混成一种的话，被拒时要白等两轮超时。
+
+    一次翻页往往不止一个请求：商品接口、埋点、筛选统计都会发。
+    谁先回来不一定，所以不能"等到第一条就收工"——那条很可能是埋点。
+    """
+    deadline = time.monotonic() + wait
+    saw = False
+    while time.monotonic() < deadline:
+        time.sleep(0.4)
+        total = _eval(ws, CAUGHT_LEN)
+        if not isinstance(total, (int, float)) or total <= start:
+            continue
+        chunk = _eval(ws, "window.__caught.slice(%d).map(c => c.body)" % start, timeout=25)
+        if not isinstance(chunk, list):
+            continue
+        fresh = [item for item in chunk if isinstance(item, str)]
+        if accept is None:
+            return fresh, True
+        good = [item for item in fresh if accept(item)]
+        if good:
+            return good, True
+        # 有响应但都不是数据。给它一秒缓冲——商品接口通常比埋点慢一点，
+        # 别在埋点刚回来的时候就把这一页判死。
+        saw = True
+        time.sleep(1.0)
+        chunk = _eval(ws, "window.__caught.slice(%d).map(c => c.body)" % start, timeout=25)
+        if isinstance(chunk, list):
+            good = [item for item in chunk if isinstance(item, str) and accept(item)]
+            if good:
+                return good, True
+        return [], True
+    return [], saw
+
+
+def grab_json_pages(
+    url: str,
+    profile_dir: str,
+    pages: int = 1,
+    headed: bool = False,
+    timeout: float = 35.0,
+    step_wait: float = 10.0,
+    accept=None,
+    budget=None,
+) -> list[str] | None:
+    """点「下一页」，把页面自己发的 JSON 响应收下来。
+
+    accept(body) 用来判断"这条响应是不是我要的数据"——由调用方给，
+    因为只有它知道什么算记录。埋点、筛选统计那类 JSON 必须先剔掉，
+    否则它们会比商品接口回来得更早，把真正的数据挤掉。
+
+    budget 传进来时，遇到"站点回了但没数据"会冷却一段再点一次——
+    这类拒绝多半是限流，隔十几秒往往就过了；连着拒两次就别再顶了。
+
+    - 返回 None：浏览器没起来（没装、或配置目录被占用），翻页这件事没做成；
+    - 返回 []：浏览器跑了，但一页有效数据都没截到（接口为空 / 站点不用接口翻页）。
+    两种情况给用户的解释完全不同，不能都写成"没数据"。
+    """
+    bodies: list[str] = []
+    if pages <= 1:
+        return bodies
+
+    with _session(url, profile_dir, headed) as ws:
+        if ws is None:
+            return None
+
+        _wait_ready(ws, timeout)
+        # 首屏是 SSR 出来的，Vue 还要再挂一次事件。挂完之前点「下一页」是空点，
+        # 什么都没发生也不会报错——所以这里多等一拍。
+        time.sleep(1.6)
+
+        hooked = False
+        for _ in range(3):
+            if _eval(ws, _CAPTURE_JS) in ("ok", "already"):
+                hooked = True
+                break
+            time.sleep(0.6)
+        if not hooked:
+            return bodies
+
+        consumed = 0
+        for _ in range(1, pages):
+            if not isinstance(_eval(ws, CAUGHT_LEN), (int, float)):
+                break
+
+            # 一次点击可能落在事件还没绑好的时候，给它两次机会；
+            # 但站点已经明确回了"没数据"就不重试，干等没有意义。
+            fresh: list[str] = []
+            for _attempt in range(2):
+                if not _eval(ws, _ADVANCE_JS, timeout=8):
+                    break
+                fresh, saw = _collect(ws, consumed, accept, step_wait)
+                if fresh:
+                    break
+                if not saw:
+                    # 连请求都没发出去：多半是点空了，再点一次值得
+                    continue
+                # 回了，但回的不是数据。多半是限流，退一段再点一次。
+                if _attempt == 0 and budget is not None:
+                    budget.cool_down(COOLDOWN_SECONDS, "翻页接口拒绝")
+                    time.sleep(COOLDOWN_SECONDS)
+                    continue
+                break
+            if not fresh:
+                break
+
+            bodies.extend(fresh)
+            consumed = _eval(ws, CAUGHT_LEN) or consumed
+            # 连点会触发站点的限流（京东热卖的翻页接口连点几次就开始返 400）。
+            # 两秒的间隔实测能连着翻几页，也差不多是正常人翻页的速度。
+            time.sleep(2.0)
+
+    return bodies

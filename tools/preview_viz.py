@@ -259,6 +259,38 @@ let lm, chartLabels = [];
 while ((lm = labelRe.exec(lineCatSvg)) !== null) chartLabels.push(lm[1]);
 ok(chartLabels.length >= 3 && new Set(chartLabels).size === chartLabels.length, '折线横轴标签互不相同');
 
+/* 8. 纵轴刻度：大数缩成万 / 亿 / 万亿，整条轴单位一致，且短到不会被画布裁掉。
+     以前 10 位编号当指标时，左边距只有 58px，标签被裁成三个一样的 10,000,000。 */
+const hugeTicks = ticksOf(scaleFor(0, 1.5e13));
+ok(hugeTicks.every((t) => t.text.length <= 6),
+   '万亿级刻度不超过 6 个字符：' + hugeTicks.map((t) => t.text).join(' / '));
+ok(new Set(hugeTicks.map((t) => t.text)).size === hugeTicks.length, '刻度文字互不相同');
+ok(hugeTicks.filter((t) => t.v !== 0).every((t) => /万亿$/.test(t.text)), '整条轴统一用「万亿」');
+const midTicks = ticksOf(scaleFor(0, 1e6));
+ok(midTicks.filter((t) => t.v !== 0).every((t) => /万$/.test(t.text)), '百万级统一用「万」，不会和千分位混排');
+const plainTicks = ticksOf(scaleFor(0, 1e4));
+ok(plainTicks.every((t) => !/万|亿/.test(t.text)), '一万以内仍用千分位原样显示');
+
+/* 9. 编号 / SKU 这类列是标识不是度量，不能进指标，也不该当维度 */
+const idRows = [
+  { '编号': '100320690689', '价格': '5999.00', '店铺': 'A' },
+  { '编号': '100320716471', '价格': '9498.00', '店铺': 'B' }
+];
+ok(isIdentifierColumn(idRows, '编号'), '编号列被识别成主键');
+ok(!isIdentifierColumn(idRows, '价格'), '价格列不会被误判成主键');
+ok(cardinality(idRows, '店铺') === 2 && cardinality(idRows, '编号') === 2, 'cardinality 数的是不同取值');
+
+/* 10. 坐标轴自己要说明是什么，否则用户只能猜 */
+const titled = svgBar(
+  prepare(aggregate([{ g: 'A' }, { g: 'B' }, { g: 'C' }], 'g', COUNT), 'bar', COUNT).items,
+  { x: '店铺', y: '数量（条数）' }
+);
+ok(titled.indexOf('横轴 · 店铺') >= 0, '横轴写明维度');
+ok(titled.indexOf('纵轴 · 数量（条数）') >= 0, '纵轴写明指标');
+ok(titled.indexOf('rotate(-90') >= 0, '纵轴标题竖排，不占绘图区');
+ok(svgBar(prepare(aggregate([{ g: 'A' }, { g: 'B' }], 'g', COUNT), 'bar', COUNT).items)
+   .indexOf('横轴') < 0, '没传 axis 时不画轴标题（预览脚本和旧调用保持兼容）');
+
 /* 8. 指标语义：中位数 / 最大 / 最小 / 销售额（单价 × 销量） */
 const priceRows = [
   { 'g': 'A', '价格': '100' },

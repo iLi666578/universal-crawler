@@ -65,6 +65,17 @@
   .adapter.active{background:var(--surface);border-color:var(--border-strong)}
   .adapter .nm{font-size:13px;font-weight:500;display:flex;align-items:center;gap:6px}
   .adapter .sub{font:400 11px var(--mono);color:var(--faint);margin-top:3px;display:flex;gap:6px;align-items:center}
+  /* 删除按钮常驻但很淡，悬停才变红：右键菜单藏起来的东西没人找得到，
+     而这里手滑的代价只是多点一下 */
+  .adapter .del{
+    margin-left:auto;flex:0 0 auto;border:0;background:transparent;cursor:pointer;
+    width:20px;height:20px;border-radius:5px;padding:0;display:grid;place-items:center;
+    color:var(--faint);opacity:.5;
+    transition:opacity .12s,color .12s,background .12s;
+  }
+  .adapter:hover .del{opacity:.9}
+  .adapter .del:hover{opacity:1;color:#C0392B;background:#F3E7E4}
+  .adapter .del:focus-visible{opacity:1;outline:2px solid var(--border-strong);outline-offset:1px}
   .tag{
     font:500 10px var(--mono);padding:1px 5px;border-radius:4px;background:#EDEBE4;color:var(--muted);
     text-transform:uppercase;letter-spacing:.04em;flex:0 0 auto;
@@ -334,6 +345,12 @@
     padding:9px 16px;border-radius:8px;background:#1E1E1B;color:#fff;font-size:12.5px;line-height:1.5;
     opacity:0;pointer-events:none;transition:opacity .18s,transform .18s;z-index:120;box-shadow:0 6px 20px rgba(0,0,0,.18)}
   .toast.on{opacity:1;transform:translateX(-50%) translateY(0)}
+  .toast .toast-act{
+    margin-left:9px;border:0;border-radius:5px;padding:2px 9px;cursor:pointer;
+    background:rgba(255,255,255,.18);color:#fff;font-size:12px;font-weight:500;
+    font-family:inherit;pointer-events:auto;
+  }
+  .toast .toast-act:hover{background:rgba(255,255,255,.3)}
 
   /* 关键词命中 */
   .keyword-bar{
@@ -496,6 +513,7 @@
               <h2>抓取结果</h2>
               <p class="muted" id="uResultMeta"></p>
             </div>
+            <button class="btn ghost" id="uSaveAdapterBtn" title="把这次识别结果固化成适配器，下次直接按配置跑">存为适配器</button>
             <a class="btn ghost" id="uDownloadBtn" download>下载 CSV</a>
           </div>
           <div class="img-note hidden" id="uImgNote"></div>
@@ -759,9 +777,70 @@
         '<div class="sub"><span class="tag">' + esc(a.kind || '?') + '</span>' +
         '<span>' + esc(a.file) + '</span></div>';
       el.onclick = () => selectAdapter(a);
+
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'del';
+      del.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" '
+        + 'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+        + '<path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>';
+      del.title = '删掉这个适配器（只删配置，抓到的 CSV 和图片不受影响）';
+      del.setAttribute('aria-label', '删除适配器 ' + (a.name || a.file));
+      del.onclick = (ev) => {
+        ev.stopPropagation();   // 别顺带把这一项选中了
+        removeAdapter(a);
+      };
+      el.querySelector('.nm').appendChild(del);
       box.appendChild(el);
     });
     $('quickCard').classList.toggle('active', state.mode === 'universal');
+  }
+
+  async function deleteAdapterFile(file) {
+    const res = await fetch(API + '/api/adapters/' + encodeURIComponent(file), { method: 'DELETE' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
+    return data;
+  }
+
+  async function removeAdapter(a) {
+    const label = a.name || a.file;
+    if (!confirm('删除适配器「' + label + '」？\n\n' + a.file
+      + '\n\n只删这一份配置，抓到的 CSV 和图片不受影响。')) return;
+
+    try {
+      await deleteAdapterFile(a.file);
+
+      // 删的正好是当前打开的那个：右侧不能还挂着一份已经不存在的配置
+      if (state.current && state.current.file === a.file) {
+        const wasOpen = state.mode === 'adapter';
+        state.current = null;
+        if (wasOpen) {
+          state.mode = null;
+          hideAll();
+          show($('emptyState'), true);
+          paintToolbar();
+        }
+      }
+      toast('已删除 ' + a.file);
+      await loadAdapters();
+    } catch (err) {
+      toast('删除失败：' + err.message);
+    }
+  }
+
+  /* 「存为适配器」点错了的后悔药：提示条上的撤销不走确认框，
+     因为这本身就是用户明确的第二次动作 */
+  async function undoAdapter(file) {
+    try {
+      await deleteAdapterFile(file);
+      toast('已撤销，' + file + ' 已删除');
+      // 撤销之后还能重新存：把按钮恢复成可点状态
+      if (pendingDraft) setAdapterDraft(pendingDraft);
+      await loadAdapters();
+    } catch (err) {
+      toast('撤销失败：' + err.message + '，可在左侧点 × 手动删除');
+    }
   }
 
   /* ---------------- 切换面板 ---------------- */
@@ -1202,7 +1281,10 @@
     const pagesInfo = (result.requested_pages || 1) > 1
       ? ' · ' + (result.pages || 1) + '/' + result.requested_pages + ' 页'
       : '';
-    const tail = method + login + pagesInfo + ' · 耗时 ' + (result.elapsed ?? 0) + 's';
+    const budget = result.budget || {};
+    const used = budget.requests ? ' · ' + budget.requests + ' 次请求' : '';
+    const cooled = budget.cooldowns ? '（限流冷却 ' + Math.round(budget.waited || 0) + 's）' : '';
+    const tail = method + login + pagesInfo + used + cooled + ' · 耗时 ' + (result.elapsed ?? 0) + 's';
     if (kw) {
       const pct = parsed ? (hits / parsed * 100).toFixed(1) : '0.0';
       $('uResultMeta').textContent =
@@ -1215,6 +1297,7 @@
 
     $('uDownloadBtn').dataset.href = API + '/api/jobs/' + jobId + '/csv';
     setDownload($('uDownloadBtn'), parsed > 0, '这次没有抓到数据，没有可下载的文件');
+    setAdapterDraft(result.adapter_draft || null, result.adapter_note);
     renderImgNote($('uImgNote'), result.images);
     show($('uResultBox'), true);
 
@@ -1225,6 +1308,9 @@
         no_next: '页面上没有可用的翻页入口，自动点击和滚动也没能加载出更多内容',
         fetch_failed: '翻到第 ' + (actual + 1) + ' 页时请求失败，先停在这里',
         same_content: '翻页之后没有出现新内容',
+        api_empty: '翻页接口这次没返回商品（有的站点第 1 页之后要登录或限流），只拿到首屏的 ' + actual + ' 页',
+        single_page: '这一页只有一屏（帖子/详情页），没有下一页可翻',
+        no_browser: '要翻页得用浏览器点「下一页」，但浏览器没能打开，只拿到首屏的 ' + actual + ' 页',
       };
       let text = reasons[result.stopped_reason] || ('设定了 ' + requested + ' 页，实际只抓了 ' + actual + ' 页');
       if (result.stopped_reason === 'same_content') {
@@ -1442,12 +1528,79 @@
     return Number.isInteger(n) ? String(n) : n.toFixed(1);
   }
 
+  /* 刻度数字太长会顶到画布外面，被裁掉开头之后几个刻度看起来一模一样
+     （京东那批商品按「编号」取最小值，纵轴就变成三个 10,000,000）。
+     大数统一缩成「万 / 亿 / 万亿」。 */
+  function shrink(v) {
+    const abs = Math.abs(v);
+    const digits = abs >= 100 ? 0 : abs >= 10 ? 1 : 2;
+    return String(Number(v.toFixed(digits)));
+  }
+
+  const AXIS_UNITS = [
+    { size: 1e12, suffix: '万亿' },
+    { size: 1e8, suffix: '亿' },
+    { size: 1e4, suffix: '万' },
+  ];
+
+  /* 一条轴只用一种单位。逐个值判断会出现「1万」和「7,500」混排，
+     看着像两套刻度；而「亿」上面还得有「万亿」，
+     否则 1e13 会写成 100000亿，一样读不出来。 */
+  function axisUnitFor(maxAbs) {
+    if (maxAbs < 1e6) return null;
+    return AXIS_UNITS.find((u) => maxAbs >= u.size) || AXIS_UNITS[AXIS_UNITS.length - 1];
+  }
+
   /* 轴刻度可能是 0.25、2.5 这种数，不能沿用数值标签的一位小数，
      否则 0.25 会显示成 0.3，看起来像刻度没对齐 */
-  function fmtAxis(v, step) {
+  function fmtAxis(v, step, unit) {
+    if (unit) return shrink(v / unit.size) + unit.suffix;
     if (Number.isInteger(v)) return fmt(v);
     const digits = step < 0.01 ? 4 : step < 0.1 ? 3 : 2;
     return v.toFixed(digits).replace(/\.?0+$/, '');
+  }
+
+  function ticksOf(scale) {
+    const count = Math.round((scale.top - scale.bottom) / scale.step);
+    const unit = axisUnitFor(Math.max(Math.abs(scale.bottom), Math.abs(scale.top)));
+    const list = [];
+    for (let i = 0; i <= count; i++) {
+      const v = scale.bottom + i * scale.step;
+      list.push({ v: v, text: fmtAxis(v, scale.step, unit) });
+    }
+    return list;
+  }
+
+  /* 左边距按最长的刻度文字反推，不写死 58：
+     写死的话位数一多就被画布裁掉，用户看到的是残缺数字。 */
+  function plotFrame(scale, H) {
+    const ticks = ticksOf(scale);
+    const widest = Math.max.apply(null, ticks.map((t) => t.text.length));
+    const pad = {
+      t: 28,
+      r: 24,
+      // 底部从 84 加到 104：横轴说明文字要有地方放，旋转标签也不至于贴边
+      b: 104,
+      l: Math.min(150, Math.max(58, Math.round(16 + widest * 7.8))),
+    };
+    return { ticks: ticks, pad: pad, ih: H - pad.t - pad.b };
+  }
+
+  /* 坐标轴得自己说明白：纵轴是什么指标、横轴是什么维度。
+     以前图上只有刻度数字，用户只能猜。 */
+  function axisTitles(pad, ih, W, H, axis) {
+    if (!axis) return '';
+    let out = '';
+    if (axis.y) {
+      const cy = pad.t + ih / 2;
+      out += '<text x="13" y="' + cy + '" text-anchor="middle" font-size="11" fill="#9A9890"'
+        + ' transform="rotate(-90 13 ' + cy + ')">' + esc('纵轴 · ' + trunc(axis.y, 20)) + '</text>';
+    }
+    if (axis.x) {
+      out += '<text x="' + (W / 2) + '" y="' + (H - 10) + '" text-anchor="middle" font-size="11"'
+        + ' fill="#9A9890">' + esc('横轴 · ' + trunc(axis.x, 26)) + '</text>';
+    }
+    return out;
   }
 
   function toNumber(v) {
@@ -1486,6 +1639,33 @@
       if (toNumber(v) !== null) ok += 1;
     }
     return total > 0 && ok / total >= 0.7;
+  }
+
+  /* 编号 / SKU / 订单号这类列的值确实也是数字，但它是「标识」不是「度量」。
+     拿它算最小最大，纵轴会变成一串 100000000；拿它当维度，又几乎每条一类。
+     表格里留着看，图表里不该出现。 */
+  function isIdentifierColumn(rows, col) {
+    if (/编号|序号|单号|条码|编码|电话|手机号|邮编|^id$|_id$|sku/i.test(String(col))) return true;
+    const vals = [];
+    for (const row of rows.slice(0, 60)) {
+      const n = toNumber(row[col]);
+      if (n !== null) vals.push(n);
+    }
+    if (vals.length < 4) return false;
+    const unique = new Set(vals).size;
+    /* 全是 5 位以上、而且几乎不重复的整数：典型主键 */
+    return unique / vals.length >= 0.9
+      && vals.every((v) => Number.isInteger(v) && Math.abs(v) >= 10000);
+  }
+
+  /* 一列有多少个不同取值。用来挑默认维度、判断分组是不是细到没意义 */
+  function cardinality(rows, col) {
+    const set = new Set();
+    for (const row of rows.slice(0, 200)) {
+      const v = row[col];
+      set.add(v === null || v === undefined ? '' : String(v));
+    }
+    return set.size;
   }
 
   /* 时间列按天归并，否则折线图会有几百个点 */
@@ -1759,13 +1939,14 @@
     return out;
   }
 
-  function svgBar(data) {
+  function svgBar(data, axis) {
     const W = 880, H = 350;
-    const pad = { t: 28, r: 24, b: 84, l: 58 };
-    const iw = W - pad.l - pad.r, ih = H - pad.t - pad.b;
     const vals = data.map((d) => d.value);
     const integer = vals.every((v) => Number.isInteger(v));
     const scale = scaleFor(Math.min(...vals, 0), Math.max(...vals, 1), integer);
+    const frame = plotFrame(scale, H);
+    const pad = frame.pad, ih = frame.ih;
+    const iw = W - pad.l - pad.r;
     const span = scale.top - scale.bottom || 1;
     const py = (v) => pad.t + ih - (ih * (v - scale.bottom)) / span;
     const zeroY = py(0);
@@ -1774,14 +1955,13 @@
     const rotate = data.length > 7;
 
     let out = '<svg class="chart-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img">';
-    const ticks = Math.round((scale.top - scale.bottom) / scale.step);
-    for (let i = 0; i <= ticks; i++) {
-      const v = scale.bottom + i * scale.step;
-      const y = py(v);
-      const zero = Math.abs(v) < scale.step / 1000;
+    out += axisTitles(pad, ih, W, H, axis);
+    frame.ticks.forEach((tick) => {
+      const y = py(tick.v);
+      const zero = Math.abs(tick.v) < scale.step / 1000;
       out += '<line x1="' + pad.l + '" y1="' + y + '" x2="' + (W - pad.r) + '" y2="' + y + '" stroke="' + (zero ? '#B4B2A9' : '#EDEBE4') + '" stroke-width="1"/>';
-      out += '<text x="' + (pad.l - 10) + '" y="' + (y + 4) + '" text-anchor="end" font-size="11" fill="#9A9890">' + fmtAxis(v, scale.step) + '</text>';
-    }
+      out += '<text x="' + (pad.l - 10) + '" y="' + (y + 4) + '" text-anchor="end" font-size="11" fill="#9A9890">' + tick.text + '</text>';
+    });
 
     data.forEach((d, i) => {
       const edge = py(d.value);
@@ -1800,13 +1980,14 @@
     return out + '</svg>';
   }
 
-  function svgLine(data) {
+  function svgLine(data, axis) {
     const W = 880, H = 350;
-    const pad = { t: 28, r: 24, b: 84, l: 58 };
-    const iw = W - pad.l - pad.r, ih = H - pad.t - pad.b;
     const vals = data.map((d) => d.value);
     const integer = vals.every((v) => Number.isInteger(v));
     const scale = scaleFor(Math.min(...vals, 0), Math.max(...vals, 1), integer);
+    const frame = plotFrame(scale, H);
+    const pad = frame.pad, ih = frame.ih;
+    const iw = W - pad.l - pad.r;
     const span = scale.top - scale.bottom || 1;
     const step = data.length > 1 ? iw / (data.length - 1) : iw;
     const rotate = data.length > 8;
@@ -1816,14 +1997,13 @@
     const zeroY = py(0);
 
     let out = '<svg class="chart-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img">';
-    const ticks = Math.round((scale.top - scale.bottom) / scale.step);
-    for (let i = 0; i <= ticks; i++) {
-      const v = scale.bottom + i * scale.step;
-      const y = py(v);
-      const zero = Math.abs(v) < scale.step / 1000;
+    out += axisTitles(pad, ih, W, H, axis);
+    frame.ticks.forEach((tick) => {
+      const y = py(tick.v);
+      const zero = Math.abs(tick.v) < scale.step / 1000;
       out += '<line x1="' + pad.l + '" y1="' + y + '" x2="' + (W - pad.r) + '" y2="' + y + '" stroke="' + (zero ? '#B4B2A9' : '#EDEBE4') + '" stroke-width="1"/>';
-      out += '<text x="' + (pad.l - 10) + '" y="' + (y + 4) + '" text-anchor="end" font-size="11" fill="#9A9890">' + fmtAxis(v, scale.step) + '</text>';
-    }
+      out += '<text x="' + (pad.l - 10) + '" y="' + (y + 4) + '" text-anchor="end" font-size="11" fill="#9A9890">' + tick.text + '</text>';
+    });
 
     const points = data.map((d, i) => px(i) + ',' + py(d.value)).join(' ');
     const area = px(0) + ',' + zeroY + ' ' + points + ' ' + px(data.length - 1) + ',' + zeroY;
@@ -1902,14 +2082,15 @@
     const dimSel = $(el.dim), metSel = $(el.metric);
     if (!data) { dimSel.innerHTML = ''; metSel.innerHTML = ''; return; }
 
-    /* 命中列是检索产物，不该混进图表维度（片段文本会把分组打成一片） */
+    /* 命中列是检索产物，不该混进图表维度（片段文本会把分组打成一片）；
+       编号类列是标识不是分类，放进来只会得到"每条一类"的空图 */
     const usable = (c) => !HIT_COLS.includes(c) && !isUrlColumn(data.rows, c);
-    const dims = data.columns.filter(usable);
+    const ident = (c) => isIdentifierColumn(data.rows, c);
+    let dims = data.columns.filter((c) => usable(c) && !ident(c));
+    if (!dims.length) dims = data.columns.filter(usable);
     dimSel.innerHTML = dims.map((c) => '<option>' + esc(c) + '</option>').join('');
-    const preferred = dims.find((c) => /时间|日期|date|time/i.test(c)) || dims[0];
-    if (preferred) dimSel.value = preferred;
 
-    const nums = data.columns.filter((c) => usable(c) && isNumericColumn(data.rows, c));
+    const nums = data.columns.filter((c) => usable(c) && !ident(c) && isNumericColumn(data.rows, c));
     let opts = '<optgroup label="数量"><option value="__count">数量 · 记录条数</option></optgroup>';
     if (nums.length) {
       let group = '<optgroup label="数值">';
@@ -1931,6 +2112,26 @@
       }
     }
     metSel.innerHTML = opts;
+
+    /* 默认视图要一打开就有信息量。优先级：
+       ① 有价格又有名字列（商品表）→ 按商品看价格，直接能横向比价；
+       ② 有时间列（资讯、监控类）→ 按天看数量；
+       ③ 取值 2~12 个的分类列 → 按它看分布。
+       以前直接取第一列，商品表会变成"每个商品 1 条"，40 根柱子一样高。 */
+    const nameCol = nameColumn(data.columns, data.rows);
+    const priceCol = nums.find((c) => /价格|单价|售价|金额|price/i.test(String(c))) || null;
+    let preferred = null;
+    if (priceCol && nameCol && dims.includes(nameCol)) preferred = nameCol;
+    if (!preferred) preferred = dims.find((c) => /时间|日期|date|time/i.test(c));
+    if (!preferred) {
+      const few = dims
+        .map((c) => ({ col: c, n: cardinality(data.rows, c) }))
+        .filter((x) => x.n >= 2 && x.n <= 12)
+        .sort((a, b) => a.n - b.n);
+      preferred = few.length ? few[0].col : dims[0];
+    }
+    if (preferred) dimSel.value = preferred;
+    if (preferred && preferred === nameCol && priceCol) metSel.value = 'avg:' + priceCol;
   }
 
   function setVizData(mode, columns, rows) {
@@ -1939,6 +2140,47 @@
     updateVizControls(mode);
     paintToolbar();
     if (state.chartType && state.mode === mode) renderChart();
+  }
+
+  /* 把这次的识别结果固化成适配器：下次直接按配置跑，不用再猜一遍 */
+  let pendingDraft = null;
+
+  let adapterNote = '';
+
+  function setAdapterDraft(draft, note) {
+    pendingDraft = draft;
+    adapterNote = note || '';
+    const btn = $('uSaveAdapterBtn');
+    btn.textContent = '存为适配器';
+    btn.disabled = !draft || !draft.url || !Object.keys(draft.fields || {}).length;
+    btn.title = btn.disabled
+      ? (adapterNote || '这次没有可保存的识别结果')
+      : '把「' + (draft.items || '当前列表') + '」和 ' + Object.keys(draft.fields).length + ' 个字段存成 yaml';
+  }
+
+  async function saveAdapterDraft() {
+    if (!pendingDraft) return;
+    const btn = $('uSaveAdapterBtn');
+    btn.disabled = true;
+    try {
+      const res = await fetch(API + '/api/adapters', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(pendingDraft),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || '保存失败');
+      toast('已存为适配器 ' + data.file, {
+        label: '撤销',
+        onClick: () => undoAdapter(data.file),
+      });
+      // 按钮上留痕并保持禁用：同一个结果再点一次只会多出一份 -2 副本
+      btn.textContent = '已存入 ' + data.file;
+      await loadAdapters();
+    } catch (err) {
+      toast('保存失败：' + err.message);
+      btn.disabled = false;
+    }
   }
 
   function renderChart() {
@@ -2049,19 +2291,48 @@
     if (metric.type === 'sum' && kind !== 'time' && stats.n <= aggregated.length) {
       hints.push('<span>每个分类平均只有 1 条记录，「总和」等于这些值直接相加，没有汇总多条的意义；比价格水平用<b>平均 / 中位数</b>，比数量用<b>数量</b>。</span>');
     }
+
+    /* 维度细到"每条记录一类"时，柱高就是那条记录本身，看不出任何分布——
+       京东那批商品按「价格」分组就是这样，33 个价格各一根柱子、高度几乎一样。
+       这不是图画错了，是维度选错了，所以给一个换回去的按钮。 */
+    const nameCol = nameColumn(data.columns, data.rows);
+    if (kind === 'category' && nameCol && nameCol !== dim
+      && aggregated.length >= 8 && stats.n / aggregated.length <= 1.5) {
+      const priceCol = data.columns.find((c) => /价格|单价|售价|金额|price/i.test(String(c))
+        && isNumericColumn(data.rows, c) && !isIdentifierColumn(data.rows, c));
+      hints.push('<span>「' + esc(dim) + '」有 ' + aggregated.length + ' 个不同取值，几乎每条记录各成一类，'
+        + '柱高就是那条记录本身的数值，看不出分布。</span>'
+        + '<button class="btn ghost small" data-dim="' + esc(nameCol) + '"'
+        + (priceCol ? ' data-metric="avg:' + esc(priceCol) + '"' : '') + '>'
+        + '按「' + esc(trunc(nameCol, 10)) + '」看每一条</button>');
+    }
     const hint = hints.map((h) => '<div class="chart-hint">' + h + '</div>').join('');
+
+    /* 坐标轴自己说明白：纵轴是指标，横轴是维度 */
+    const axis = {
+      x: dim,
+      y: metric.type === 'count' ? '数量（条数）' : metricText,
+    };
 
     const notes = result.notes.length
       ? '<div class="chart-notes" style="font-size:11.5px;color:#BA7517;margin-top:2px">' + esc(result.notes.join(' · ')) + '</div>'
       : '';
     canvas.innerHTML = summary + hint
-      + (state.chartType === 'bar' ? svgBar(list)
-        : state.chartType === 'line' ? svgLine(list)
+      + (state.chartType === 'bar' ? svgBar(list, axis)
+        : state.chartType === 'line' ? svgLine(list, axis)
           : svgPie(list, label)) + notes;
 
     /* 提示条上的「改用柱状图 / 折线图」直接切类型，不用再去左边工具栏找 */
     canvas.querySelectorAll('[data-switch]').forEach((btn) => {
       btn.onclick = () => setChartType(btn.dataset.switch);
+    });
+    /* 「换维度」按钮把维度和指标一起调好，避免换完还是"每条一类" */
+    canvas.querySelectorAll('[data-dim]').forEach((btn) => {
+      btn.onclick = () => {
+        $(el.dim).value = btn.dataset.dim;
+        if (btn.dataset.metric) $(el.metric).value = btn.dataset.metric;
+        renderChart();
+      };
     });
     show(box, true);
   }
@@ -2084,7 +2355,7 @@
   }
 
   let toastTimer = null;
-  function toast(msg) {
+  function toast(msg, action) {
     let el = $('toast');
     if (!el) {
       el = document.createElement('div');
@@ -2093,9 +2364,21 @@
       document.body.appendChild(el);
     }
     el.textContent = msg;
+    if (action && action.label) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'toast-act';
+      btn.textContent = action.label;
+      btn.onclick = () => {
+        el.classList.remove('on');
+        action.onClick();
+      };
+      el.appendChild(btn);
+    }
     el.classList.add('on');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove('on'), 3200);
+    // 带撤销的提示要留够时间：3 秒还没看清就没了
+    toastTimer = setTimeout(() => el.classList.remove('on'), action ? 8000 : 3200);
   }
 
   function blobToDataUrl(blob) {
@@ -2571,6 +2854,7 @@
 
   $('quickCard').onclick = openUniversal;
   $('uRunBtn').onclick = startUniversal;
+  $('uSaveAdapterBtn').onclick = saveAdapterDraft;
   $('kwInput').addEventListener('input', () => {
     clearTimeout(state.kwTimer);
     state.kwTimer = setTimeout(refreshKeyword, 350);

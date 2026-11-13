@@ -12,7 +12,7 @@ from typing import Callable
 
 from .adapter import Adapter
 from .blocked import diagnose as diagnose_response
-from .fetch import FetchError, Fetcher, decode
+from .fetch import Budget, FetchError, Fetcher, decode
 from .paths import OUT_DIR, STATE_DIR
 from .storage import Dedupe, LazyCsvSink
 
@@ -23,6 +23,37 @@ COLLECT_LIMIT = 5000
 DEFAULT_STATE = os.path.join(STATE_DIR, "seen.db")
 
 REQUEST_TAIL = 58
+
+
+class _HtmlResponse:
+    """render_html 返回的是字符串，而适配器要的是"像 requests 响应"的东西。"""
+
+    status_code = 200
+    headers = {"Content-Type": "text/html;charset=utf-8"}
+
+    def __init__(self, text: str) -> None:
+        self.content = text.encode("utf-8", errors="replace")
+
+
+def _load(adapter: Adapter, fetcher: Fetcher, url: str, params: dict | None):
+    """按适配器的要求取页面：默认直连，`render: true` 时先渲染。
+
+    纯前端站点存成适配器后，直连只能拿到空壳，所以 yaml 里留了这一个开关。
+    """
+    if not adapter.render:
+        return fetcher.get(url, params)
+
+    from urllib.parse import urlencode
+
+    from .universal import render_html
+
+    target = url
+    if params:
+        target += ("&" if "?" in url else "?") + urlencode(params)
+    html = render_html(target)
+    if not html:
+        raise FetchError("渲染失败：没取到页面内容")
+    return _HtmlResponse(html)
 
 
 def _request_label(url: str, params: dict | None, page_param: str | None = None) -> str:
@@ -55,6 +86,7 @@ def run(
     quiet: bool = False,
     on_progress: ProgressHook | None = None,
     collect: bool = True,
+    budget_per_hour: int = 600,
 ) -> dict:
     adapter = Adapter.load(adapter_path)
     fieldnames = list(adapter.fields.keys())
@@ -87,7 +119,7 @@ def run(
     emit({"phase": "start", "page": 0, "pages": total_pages,
           "parsed": 0, "added": 0, "written": 0, "total_seen": 0})
 
-    fetcher = Fetcher(headers=adapter.headers)
+    fetcher = Fetcher(headers=adapter.headers, budget=Budget(per_hour=budget_per_hour))
     dedupe = Dedupe(state_path, namespace=adapter.name) if use_dedupe else None
 
     started = time.monotonic()
@@ -115,7 +147,7 @@ def run(
             requests.append(label)
 
             try:
-                resp = fetcher.get(url, params)
+                resp = _load(adapter, fetcher, url, params)
             except FetchError as exc:
                 # 404 / 403 / 429 这些不该只丢一句"抓取失败"，
                 # 得告诉用户是地址错了、被拦了，还是请求太密
@@ -188,6 +220,10 @@ def run(
             page_fresh = 0
             for item in items:
                 row = adapter.map_item(item)
+                # 广告位、占位卡抽出来是空的：别写进表里凑一行空数据
+                probe_keys = [k for k in ("标题", "链接") if k in row]
+                if probe_keys and not any(row.get(k) for k in probe_keys):
+                    continue
                 key = row.get(adapter.key_field) if adapter.key_field else None
                 seen_total += 1
                 if collect and len(parsed_rows) < COLLECT_LIMIT:
@@ -254,6 +290,7 @@ def run(
         "parsed_rows": parsed_rows,
         "blocked": diagnosis,
         "requests": requests,
+        "budget": fetcher.budget.snapshot(),
         "page_log": page_log,
         "same_request": total_pages > 1 and len(requests) > 1 and len(set(requests)) == 1,
         "stalled_pages": stalled_pages,
@@ -291,7 +328,7 @@ def run(
 def preview(adapter_path: str, rows: int = 3) -> None:
     """只抓第一页、打印前几行，用来调选择器。"""
     adapter = Adapter.load(adapter_path)
-    fetcher = Fetcher(headers=adapter.headers)
+    fetcher = Fetcher(headers=adapter.headers, budget=Budget(per_hour=budget_per_hour))
     resp = fetcher.get(adapter.page_url(0), adapter.page_params(0))
     items = adapter.iter_items(resp)
 

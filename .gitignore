@@ -17,6 +17,8 @@ build/
 dist/
 *.spec
 *.exe
+# 覆盖正在运行的 exe 时会先改名成这个，别进仓库
+*.exe.old-*
 *.zip
 
 # 编辑器

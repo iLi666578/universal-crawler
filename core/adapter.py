@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime
 from typing import Any
@@ -42,6 +43,8 @@ class Adapter:
         self.headers = dict(source.get("headers") or {})
         self.pagination = source.get("pagination") or {}
         self.items_expr = source.get("items") or ""
+        # 有些站点直连只能拿到空壳，适配器也得能要求"先渲染再说"
+        self.render = bool(source.get("render"))
         self.fields: dict[str, dict] = cfg.get("fields") or {}
         self.key_field = cfg.get("key") or (next(iter(self.fields), None))
         self.base_url = source.get("base_url") or self._guess_base()
@@ -89,6 +92,20 @@ class Adapter:
 
     def iter_items(self, resp) -> list:
         text = decode(resp)
+        if self.kind in ("embedded", "js"):
+            # embedded：页面 HTML 里内嵌的 JSON；js：专门的数据脚本（js/data.js）
+            from .embedded import pick, pick_js
+
+            found = pick_js(text) if self.kind == "js" else pick(text)
+            if not found:
+                return []
+            # yaml 里写了 items 路径时校验一下，路径对不上就说明站点换了结构，
+            # 宁可返回空让上层报"没取到"，也别默默换成另一批数据。
+            if self.items_expr and found["path"] and self.items_expr != found["path"]:
+                hit = found["path"].endswith(self.items_expr) or found["path"] == self.items_expr
+                if not hit:
+                    return []
+            return found["records"]
         if self.kind == "json":
             payload = json.loads(text)
             # `data.items` 命中的是列表本身，需要摊平一层
@@ -114,7 +131,7 @@ class Adapter:
     def _value(self, item: Any, spec: dict, ctx: dict) -> Any:
         if "template" in spec:
             raw = self._from_template(item, spec["template"], ctx)
-        elif self.kind == "json":
+        elif self.kind in ("json", "embedded", "js"):
             raw = self._from_json(item, spec)
         else:
             raw = self._from_html(item, spec)
@@ -171,15 +188,28 @@ class Adapter:
                 return spec.get("default")
             raw = match.group(0)
             return int(float(raw)) if out_type == "int" else float(raw)
-        if out_type == "datetime" and isinstance(raw, str):
-            return _parse_dt(raw, spec.get("format"))
+        if out_type == "datetime":
+            # 接口里的时间常是数字时间戳，不是字符串——直接 isinstance 判断会漏掉
+            return _parse_dt(str(raw), spec.get("format"))
 
         if spec.get("absolute") and isinstance(raw, str):
-            raw = _absolute(raw, self.base_url)
+            from .embedded import _image_base
+
+            raw = _absolute(raw, self.base_url, _image_base(self.base_url))
         return raw
 
 
 def _parse_dt(value: str, fmt: str | None) -> str:
+    # 十位/十三位纯数字 = 秒级/毫秒级时间戳（书签站的 addDate、接口的 createTime 都是这样）
+    text = str(value).strip()
+    if not fmt and text.isdigit() and 10 <= len(text) <= 13:
+        number = float(text)
+        if number > 1e11:
+            number /= 1000.0
+        try:
+            return datetime.fromtimestamp(number).isoformat(sep=" ")[:19]
+        except (OSError, ValueError, OverflowError):
+            return value
     if fmt:
         try:
             return datetime.strptime(value, fmt).isoformat(sep=" ")
@@ -193,17 +223,46 @@ def _parse_dt(value: str, fmt: str | None) -> str:
     return value
 
 
-def _absolute(url: str, base: str) -> str:
+_IMAGE_PATH = re.compile(r"^[\w./-]+\.(?:jpe?g|png|webp|gif|avif)$", re.I)
+
+
+def _absolute(url: str, base: str, image_base: str = "") -> str:
     """把页面里的相对地址补成绝对地址。
 
     不能自己 lstrip("/") 再拼——`/img/a.png` 是**站根**相对，
     拼到 `http://host/list` 上会变成 `http://host/list/img/a.png`，
     凭空多一层目录。urljoin 就是专门处理这个的，交给它。
+
+    例外是站点自己的图片 CDN：`jfs/t1/xxx.jpg` 这种既不是站根相对、也不是
+    完整地址，urljoin 会拼成 `https://re.jd.com/jfs/...`（404）。这种要按
+    站点登记过的 CDN 前缀补。
     """
     if url.startswith("//"):
         return "https:" + url
     if url.startswith("http://") or url.startswith("https://"):
         return url
+    if image_base and not url.startswith("/") and _IMAGE_PATH.match(url):
+        return image_base + url.lstrip("/")
     if not base:
         return url
     return urljoin(base, url)
+
+
+def resolve_adapter_file(filename: str, folder: str | None = None) -> str:
+    """把用户给的文件名解析成适配器目录里的路径，挡住路径穿越。
+
+    删除适配器是直接删磁盘文件，不能只信前端传什么。只接受
+    `adapters/` 下的 `*.yaml` 文件名：带目录的（`../api.py`、`C:////x.yaml`、
+    `sub/x.yaml`）、`_` 开头的模板、别的扩展名，一律拒绝。
+
+    用 `basename(name) != name` 一次挡掉所有带目录的写法，比逐个过滤
+    `..`、`/`、`\\` 更省事，也不容易漏。
+    """
+    from .paths import ADAPTER_DIR
+
+    name = (filename or "").strip()
+    if not name or name != os.path.basename(name) or name.startswith("_"):
+        raise ValueError("适配器文件名不合法")
+    if not name.lower().endswith(".yaml"):
+        raise ValueError("只接受 .yaml 适配器文件")
+    return os.path.join(folder or ADAPTER_DIR, name)
