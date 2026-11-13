@@ -2,6 +2,13 @@
 
 给一个网址，自动识别列表并把数据抓成表格。也能按预先配好的适配器定时采集。
 
+## 下载
+
+不想折腾 Python：到 [Releases](https://github.com/iLi666578/-/releases) 下最新的
+`pachong-x.y.z.exe`，双击即用（单文件，约 24 MB）。同一个 release 里附了 `SHA256.txt`，
+下载后可以核一下。
+
+
 ## 先看这里：运行需要什么
 
 | 项目 | 要求 | 说明 |
