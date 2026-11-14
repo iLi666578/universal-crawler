@@ -17,8 +17,12 @@
 from __future__ import annotations
 
 import json
+import re
 
 from .jsonpath import query_all
+
+_TAG = re.compile(r"<(script|style)[^>]*>.*?</\1>|<[^>]+>", re.S | re.I)
+_SPACE = re.compile(r"\s+")
 
 BLOCKED_KINDS = {"challenge", "forbidden", "rate_limit", "login"}
 
@@ -41,6 +45,8 @@ CHALLENGE_MARKERS = (
     "人机验证",
     "滑动验证",
     "安全验证",
+    "安全检测",          # 36氪：火山引擎 WAF 的"正在进行安全检测"
+    "正在进行安全",
     "访问验证",
     "请求过于频繁",
     "访问过于频繁",
@@ -49,15 +55,33 @@ CHALLENGE_MARKERS = (
     "异常流量",
     "安全拦截",
     "已拦截",
+    # 京东风控页：标题写"京东验证"，正文里是 risk/static 的静态资源
+    "京东验证",
+    "risk_handler",
+    "risk/static",
 )
 
 LOGIN_MARKERS = (
     "请先登录",
     "请登录后",
+    "请您登录后",
+    "登录知乎",
     "登录后查看",
     "登录后可",
     "login required",
     "sign in to continue",
+)
+
+# 登录框才有的说法。命中两个以上、且正文很短，基本可以断定是登录墙，
+# 不再靠"页面够不够小"——知乎的登录页 HTML 有 175 KB，正文只有 519 字。
+LOGIN_WALL_HINTS = (
+    "验证码登录",
+    "密码登录",
+    "登录/注册",
+    "扫码登录",
+    "其他方式登录",
+    "手机号登录",
+    "获取短信验证码",
 )
 
 RISK_CODE_WORDS = (
@@ -74,6 +98,21 @@ RISK_CODE_WORDS = (
 )
 
 SMALL_BODY = 120_000
+
+
+def _visible_text(html: str) -> str:
+    """去掉标签和脚本后的正文。
+
+    风控/登录页的 HTML 可能几十 KB（一堆脚本），但正文只有"请登录后查看"
+    这一行。只看 HTML 大小会把它们当成正常页面，漏掉拦截。
+    """
+    if not html:
+        return ""
+    return _SPACE.sub(" ", _TAG.sub(" ", html)).strip()
+
+
+def _visible_len(html: str) -> int:
+    return len(_visible_text(html))
 
 
 def _mk(
@@ -106,6 +145,49 @@ def _first(payload: dict, *keys):
     for key in keys:
         if key in payload:
             return payload[key]
+    return None
+
+
+# 被跳转时地址本身就是最硬的证据：这类页面往往只有一个跳转脚本，
+# 正文里连"验证"两个字都没有。京东搜索会跳到
+# `cfe.m.jd.com/privatedomain/risk_handler/...`，知乎热榜跳到
+# `/account/unhuman?type=...&need_login=true`。
+RISK_PATHS = (
+    ("risk_handler", "challenge"),
+    ("riskinfo", "challenge"),
+    ("antispider", "challenge"),
+    ("captcha", "challenge"),
+    ("/unhuman", "login"),
+    ("need_login", "login"),
+    ("/account/login", "login"),
+    ("/signin", "login"),
+    ("/passport", "login"),
+)
+
+
+def from_url(url: str) -> dict | None:
+    """按地址判断是不是被跳到了风控页/登录页。"""
+    lowered = (url or "").lower()
+    for marker, kind in RISK_PATHS:
+        if marker not in lowered:
+            continue
+        if kind == "login":
+            return _mk(
+                "login",
+                "被跳到了登录/验证页",
+                f"请求最终落在 {marker} 上，拿到的是登录提示，不是列表内容。",
+                "点「需要登录？先打开登录窗口」登录一次再抓；"
+                "如果登录了还跳这里，说明对方要求人机验证，只能自己在浏览器里过。",
+                url,
+            )
+        return _mk(
+            "challenge",
+            "被站点的风控挡住了",
+            f"请求被重定向到 {marker}，拿到的是风控页，不是内容。",
+            "勾选「真实窗口」重试；仍然被拦说明对方按网络/账号判定，"
+            "程序不会去绕验证。",
+            url,
+        )
     return None
 
 
@@ -172,7 +254,22 @@ def diagnose(status: int, body: str, kind: str = "html", items_expr: str = "") -
     """
     text = body or ""
     lowered = text.lower()
-    small = len(text) < SMALL_BODY
+    visible = _visible_text(text)
+    # 页面小，或者可见文字极少——后者是风控页的典型特征：HTML 很大，正文只有一行
+    small = len(text) < SMALL_BODY or len(visible) < 300
+
+    # 登录墙：正文就是一张登录表单。知乎热榜渲染出来只有"验证码登录/密码登录/
+    # 登录注册"，正文 500 多字，按"页面小"判不出来。
+    if len(visible) < 1200:
+        hits = sum(1 for word in LOGIN_WALL_HINTS if word in visible)
+        if hits >= 2:
+            return _mk(
+                "login",
+                "内容需要登录才能看",
+                "页面渲染出来只有登录框，没有正文。",
+                "点「需要登录？先打开登录窗口」登录一次，关掉窗口后再抓。",
+                visible[:120],
+            )
 
     if status == 401:
         return _mk(

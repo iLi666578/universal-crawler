@@ -20,6 +20,7 @@ from bs4 import BeautifulSoup
 from .adapter import Adapter
 from . import cdp
 from .blocked import diagnose as blocked_diagnose
+from .blocked import from_url as blocked_from_url
 from .blocked import summarize as blocked_summarize
 from .discover import discover, next_page_url
 from .fetch import Budget, BudgetExceeded, Fetcher, decode
@@ -175,6 +176,11 @@ def _looks_like_shell(html: str) -> bool:
 
     if html.lower().count("<script") < 5:
         return False
+
+    # 正文少到只剩导航（政府网的政策列表只有 62 个字），又挂了一堆脚本：
+    # 内容一定是脚本填的，别再当成"页面上没有列表"
+    if len(text) < 200:
+        return True
     for tag in soup.find_all(["div", "main", "section"]):
         if tag.get_text(strip=True):
             continue
@@ -359,35 +365,38 @@ def load_page(
     render: str = "auto",
     profile: str | None = None,
     visible: bool = False,
-) -> tuple[str | None, str, str]:
-    """返回 (html, 使用的方式, 直连失败原因)。
+) -> tuple[str | None, str, str, str]:
+    """返回 (html, 使用的方式, 直连失败原因, 重定向后的地址)。
 
     第三个值只在 HTTP 这一步失败时才有内容——"超时"和"连不上"要能分开说，
     否则用户对着"页面抓不下来"只能瞎猜。
+    第四个值是最终的 URL：被风控跳转时，原地址看不出问题，落在哪个地址才是证据。
     """
     html = None
     error = ""
+    final_url = ""
     if render != "always" and not visible:
         try:
             resp = fetcher.get(url)
             html = decode(resp)
+            final_url = resp.url or ""
         except Exception as exc:
             html = None
             error = f"{type(exc).__name__}: {exc}"
 
     if not visible and html is not None and render != "always" and _text_len(html) >= RENDER_MIN_TEXT:
-        return html, "http", error
+        return html, "http", error, final_url
 
     if render == "never" and not visible:
-        return html, "http", error
+        return html, "http", error, final_url
 
     rendered = render_html(url, profile=profile, visible=visible)
     if rendered and _text_len(rendered) > (_text_len(html) if html else 0):
-        return rendered, "browser", error
-    return html, ("http" if html else "failed"), error
+        return rendered, "browser", error, final_url
+    return html, ("http" if html else "failed"), error, final_url
 
 
-def _diagnose(html: str | None, url: str, error: str = "") -> dict:
+def _diagnose(html: str | None, url: str, error: str = "", final_url: str = "") -> dict:
     """返回 {reason, blocked}。
 
     这里刻意把"被拦"和"没找到列表"分开：前者用户能采取行动（换真实窗口、
@@ -396,6 +405,13 @@ def _diagnose(html: str | None, url: str, error: str = "") -> dict:
     """
     if html is None:
         lowered = error.lower()
+        # 直连被拒时 html 是空的，但状态码还在错误串里（FetchError: HTTP 403）。
+        # 403/401/429 是有明确含义的，别退回"页面抓不下来"这种模糊说法。
+        status = re.search(r"http (\d{3})", lowered)
+        if status:
+            info = blocked_diagnose(int(status.group(1)), "", "html")
+            if info:
+                return {"reason": blocked_summarize(info), "blocked": info}
         if "timeout" in lowered or "timed out" in lowered:
             return {
                 "reason": "站点响应超时——这次等够了时间也没返回内容。"
@@ -415,7 +431,9 @@ def _diagnose(html: str | None, url: str, error: str = "") -> dict:
             "blocked": None,
         }
 
-    info = blocked_diagnose(200, html, "html")
+    # 地址特征优先：风控页/登录页的正文可能只有一行跳转脚本，靠文案抓不稳。
+    # final_url 是重定向之后的地址——被风控跳转时，原地址是看不出问题的。
+    info = blocked_from_url(final_url or url) or blocked_diagnose(200, html, "html")
     if info:
         return {"reason": blocked_summarize(info), "blocked": info}
 
@@ -577,9 +595,9 @@ def _crawl(
     emit("fetching", url=url)
     # 这个站点登录过就用它的配置目录，否则用匿名配置
     profile = profile_for_url(url)
-    html, method, error = load_page(url, fetcher, render, profile=profile, visible=visible)
+    html, method, error, final_url = load_page(url, fetcher, render, profile=profile, visible=visible)
     if not html:
-        detail = _diagnose(html, url, error)
+        detail = _diagnose(html, url, error, final_url)
         return {
             "ok": False,
             "reason": detail["reason"],
@@ -641,7 +659,7 @@ def _crawl(
             else:
                 # 渲染之后还认不出来。如果渲染结果本身就是风控页，
                 # "被拦"比"没找到列表"有用得多，别把它盖掉
-                detail = _diagnose(rendered, url)
+                detail = _diagnose(rendered, url, final_url=final_url)
                 result = {
                     "ok": False,
                     "reason": detail["reason"]
@@ -661,10 +679,11 @@ def _crawl(
         method = "browser"
 
     if not result.get("ok"):
-        detail = _diagnose(html, url)
+        detail = _diagnose(html, url, final_url=final_url)
         return {
             "ok": False,
-            "reason": result.get("reason") or detail["reason"],
+            # 有确凿的拦截证据时，用拦截的结论——"没认出列表"会把人引到错误方向
+            "reason": detail["reason"] if detail.get("blocked") else (result.get("reason") or detail["reason"]),
             "blocked": result.get("blocked") or detail["blocked"],
             "method": method,
         }
@@ -761,7 +780,7 @@ def _crawl(
                 stopped_reason = "no_next"
             break
 
-        next_html, _, _ = load_page(following, fetcher, render, profile=profile, visible=visible)
+        next_html, _, _, _ = load_page(following, fetcher, render, profile=profile, visible=visible)
         if not next_html:
             stopped_reason = "fetch_failed"
             break
