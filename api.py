@@ -62,7 +62,7 @@ except Exception:
 
 WEB_INDEX = os.path.join(WEB_DIR, "index.html")
 
-app = FastAPI(title="crawl", version="0.3.0")
+app = FastAPI(title="crawl", version="0.3.1")
 
 # 允许直接用 file:// 打开 index.html 调试，线上可以收紧
 app.add_middleware(

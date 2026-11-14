@@ -297,7 +297,18 @@ def _from_captured_apis(
     if budget is not None:
         budget.acquire()   # 开浏览器本身也是一次页面请求
 
-    payloads = cdp.grab_json_initial(url, _profile_path(profile, visible), headed=visible)
+    profile_dir = _profile_path(profile, visible)
+    payloads = cdp.grab_json_initial(url, profile_dir, headed=visible)
+
+    if payloads is None:
+        # 返回 None 是"浏览器没起来"，最常见的原因是配置目录还被上一个进程占着
+        # （刚关掉窗口就重开）。换一个临时目录再试——匿名接口不需要登录态。
+        payloads = cdp.grab_json_initial(url, tempfile.mkdtemp(prefix="cap-"), headed=visible)
+    elif not payloads:
+        # 起来了但一条 JSON 都没截到：可能是这一次请求没发出来，值得再来一次。
+        # 截到了却解析不出来就不重试了，那是内容问题，不是运气问题。
+        payloads = cdp.grab_json_initial(url, profile_dir, headed=visible)
+
     if not payloads:
         return None
 
@@ -599,7 +610,9 @@ def _crawl(
 
     # DOM 一条都没认出来时，先让页面自己发接口——比渲染快，也更接近原始数据。
     # MSN 这类站 HTML 是空的、渲染也是白屏，只有接口里有正文。
+    capture_tried = False
     if shell and not result.get("ok") and not result.get("single_page_only"):
+        capture_tried = True
         captured = _from_captured_apis(url, html, profile, visible, fetcher.budget)
         if captured:
             emit("extracted", rows=captured["count"], pages=0, url="（页面接口）")
@@ -637,11 +650,14 @@ def _crawl(
                     "blocked": detail["blocked"],
                 }
         else:
-            result = {
-                "ok": False,
-                "reason": "这个页面要靠 JS 渲染，但浏览器没能取到内容——可能需要登录，或者站点限制了自动化访问",
-                "blocked": None,
-            }
+            # 空壳页已经试过"截它自己的接口"，再说"可能需要登录"就是误导了
+            reason = (
+                "这个页面的 HTML 里没有正文（纯 JS 渲染），页面自己发的接口这次也没截到数据。"
+                "再点一次「重试」——这类站偶尔会漏发请求；一直这样的话把网址发我。"
+                if capture_tried
+                else "这个页面要靠 JS 渲染，但浏览器没能取到内容——可能需要登录，或者站点限制了自动化访问"
+            )
+            result = {"ok": False, "reason": reason, "blocked": None}
         method = "browser"
 
     if not result.get("ok"):

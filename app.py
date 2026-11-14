@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import socket
 import sys
@@ -43,12 +44,28 @@ def _port_open(port: int) -> bool:
 
 
 def _healthy(port: int, timeout: float = 0.8) -> bool:
+    return _service_version(port, timeout) is not None
+
+
+def _service_version(port: int, timeout: float = 0.8) -> str | None:
+    """问一下这个端口上跑的是哪个版本；不是本程序就返回 None。"""
     try:
         url = f"http://127.0.0.1:{port}/api/health"
         with urllib.request.urlopen(url, timeout=timeout) as resp:
-            return resp.status == 200
+            if resp.status != 200:
+                return None
+            return json.loads(resp.read().decode("utf-8")).get("version")
     except Exception:
-        return False
+        return None
+
+
+def _own_version() -> str | None:
+    try:
+        from api import app
+
+        return app.version
+    except Exception:
+        return None
 
 
 def pick_port(preferred: int = 8000) -> tuple[int, bool]:
@@ -56,11 +73,21 @@ def pick_port(preferred: int = 8000) -> tuple[int, bool]:
 
     顺序很重要：先探端口再探健康。反过来的话，对一个只监听不响应的端口
     发 HTTP 请求会把 backlog 占住，后续探测就误判成「端口空闲」。
+
+    只在**版本一致**时才复用：旧进程没关干净时，8000 上照样有人应答，
+    新窗口连上去看着是新的，后端跑的却是几天前的代码——这次"改了没生效"
+    就是它。版本对不上就换一个端口，自己起一份。
     """
     if not _port_open(preferred):
         return preferred, False
-    if _healthy(preferred):
-        return preferred, True  # 自己人已经在跑，直接复用
+
+    running = _service_version(preferred)
+    mine = _own_version()
+    if running is not None and (mine is None or running == mine):
+        return preferred, True
+
+    if running is not None:
+        _log(f"端口 {preferred} 上是旧版本 {running}（当前 {mine}），换端口启动")
     for candidate in range(8010, 8080):
         if not _port_open(candidate):
             return candidate, False
