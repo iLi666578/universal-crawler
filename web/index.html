@@ -742,6 +742,7 @@
         $('healthText').textContent = '后端已连接';
         await loadAdapters();
         refreshStorage();
+        checkSessionHealth();
         return;
       } catch (err) {
         await new Promise((resolve) => setTimeout(resolve, 700));
@@ -752,6 +753,23 @@
     $('healthText').textContent = '后端未连接';
     $('emptyHint').innerHTML =
       '连不上服务。双击项目里的 <code>start.bat</code>，或在项目目录执行 <code>python api.py</code>，再刷新本页。';
+  }
+
+  let sessionHealthNotified = false;
+
+  /* 哪些站点上次被抓时要求登录？进来就提醒一次，省得用户自己记 */
+  async function checkSessionHealth() {
+    if (sessionHealthNotified) return;
+    try {
+      const res = await fetch(API + '/api/sessions');
+      const data = await res.json();
+      const need = (data.sessions || []).filter((s) => s.need_login);
+      if (!need.length) return;
+      sessionHealthNotified = true;
+      const names = need.slice(0, 3).map((s) => s.host).join('、');
+      toast('有 ' + need.length + ' 个站点需要重新登录：' + names
+        + (need.length > 3 ? ' 等' : '') + '（抓取时会提示，点按钮登录即可）');
+    } catch (err) { /* 提醒失败不影响抓取 */ }
   }
 
   async function loadAdapters() {
@@ -1024,10 +1042,10 @@
 
         onProgress(job);
         if (job.status === 'done') onDone(job, jobId);
-        else if (job.status === 'error') onFail(job.error || '抓取失败');
+        else if (job.status === 'error') onFail(job.error || '抓取失败', job);
         else poll(jobId, onProgress, onDone, onFail);
       } catch (err) {
-        onFail(err.message);
+        onFail(err.message, null);
       }
     }, 400);
   }
@@ -1122,7 +1140,7 @@
           const rows = [];
           renderTableFromJob(jobId, columns, rows, r);
         },
-        (msg) => {
+        (msg, job) => {
           $('uRunBtn').disabled = false;
           $('uRunBtn').textContent = '重试';
           $('uFill').className = 'bar-fill';
@@ -1130,8 +1148,7 @@
           $('uPct').textContent = '';
           $('uLabel').textContent = '没有识别出来';
           finishStats('universal', {}, false);
-          $('uErrorBox').textContent = msg;
-          show($('uErrorBox'), true);
+          showFailure('universal', msg, job, url, () => startUniversal());
         }
       );
     } catch (err) {
@@ -1443,13 +1460,13 @@
           }
           await renderAdapterRows(jobId, r);
         },
-        (msg) => {
+        (msg, job) => {
           $('runBtn').disabled = false;
           $('runBtn').textContent = '重试';
           $('progressLabel').textContent = '失败';
           finishStats('adapter', {}, false);
-          $('errorBox').textContent = msg;
-          show($('errorBox'), true);
+          showFailure('adapter', msg, job, (state.current && state.current.url) || '',
+            () => startAdapter());
         }
       );
     } catch (err) {
@@ -1458,6 +1475,80 @@
       $('errorBox').textContent = err.message;
       show($('errorBox'), true);
     }
+  }
+
+  /* ---------------- 失败展示：登录墙可以一键续跑 ---------------- */
+
+  let loginWatch = null;
+
+  function failureBox(mode) {
+    return $(mode === 'universal' ? 'uErrorBox' : 'errorBox');
+  }
+
+  function showFailure(mode, msg, job, url, replay) {
+    const box = failureBox(mode);
+    const blocked = job && job.blocked;
+    // 只有"确实要登录"才给这个入口：风控、403 那些点登录也没用
+    if (!blocked || blocked.kind !== 'login') {
+      box.textContent = msg;
+      show(box, true);
+      return;
+    }
+    box.innerHTML =
+      '<div>' + esc(msg) + '</div>'
+      + '<button class="btn primary" id="loginGoBtn" style="margin-top:10px">'
+      + '打开登录窗口，登录后自动继续</button>'
+      + '<div id="loginGoHint" style="margin-top:6px;color:var(--faint);font-size:12px"></div>';
+    show(box, true);
+    $('loginGoBtn').onclick = () => beginLogin(url, replay);
+  }
+
+  async function beginLogin(url, replay) {
+    const btn = $('loginGoBtn');
+    const hint = $('loginGoHint');
+    if (btn) { btn.disabled = true; btn.textContent = '等待登录…'; }
+    if (hint) hint.textContent = '在弹出的窗口里登录；登录完直接关掉窗口，程序会自动继续抓取。';
+    try {
+      const res = await fetch(API + '/api/session/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: url }),
+      });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.message || '打开登录窗口失败');
+    } catch (err) {
+      if (hint) hint.textContent = '打开登录窗口失败：' + err.message;
+      if (btn) { btn.disabled = false; btn.textContent = '再试一次'; }
+      return;
+    }
+    watchLogin(url, replay);
+  }
+
+  function watchLogin(url, replay) {
+    clearInterval(loginWatch);
+    const started = Date.now();
+    let closed = 0;
+    loginWatch = setInterval(async () => {
+      try {
+        const res = await fetch(API + '/api/session/wait?url=' + encodeURIComponent(url));
+        const st = await res.json();
+        if (st.running) { closed = 0; return; }
+        // 刚点开就"没在跑"多半是窗口还没起来，别急着下结论
+        if (Date.now() - started < 5000) return;
+        closed += 1;
+        if (closed < 2) return;
+        clearInterval(loginWatch);
+        const hint = $('loginGoHint');
+        if (!st.has_cookie) {
+          if (hint) hint.textContent = '窗口关掉了，但没检测到登录状态（可能只是关掉了网页）。再点一次按钮。';
+          const btn = $('loginGoBtn');
+          if (btn) { btn.disabled = false; btn.textContent = '再打开一次登录窗口'; }
+          return;
+        }
+        if (hint) hint.textContent = '登录状态已保存，正在继续抓取…';
+        setTimeout(() => { replay(); }, 500);
+      } catch (err) { /* 轮询抖动，下一轮再说 */ }
+    }, 1200);
   }
 
   /* ---------------- 登录态 ---------------- */

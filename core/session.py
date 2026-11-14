@@ -17,11 +17,20 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import time
 from urllib.parse import urlparse
 
-from .paths import APP_DIR
+from .paths import APP_DIR, STATE_DIR
 
 PROFILE_ROOT = os.path.join(APP_DIR, ".browser")
+
+# 登录窗口的进程句柄：窗口关掉（进程退出）就是"用户操作完了"的信号。
+# 只放在内存里——进程重启后窗口本来也不在了。
+_LOGIN_WINDOWS: dict[str, subprocess.Popen] = {}
+
+# 每个站点的会话健康状况：什么时候被要求登录过、什么时候登录过、上次成功是什么时候。
+# 用来在界面上标"需要重新登录"，而不是让用户自己记。
+HEALTH_FILE = os.path.join(STATE_DIR, "sessions.json")
 
 BROWSER_CANDIDATES = [
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -126,15 +135,79 @@ def open_login(url: str) -> dict:
         url,
     ]
     try:
-        subprocess.Popen(command)
+        proc = subprocess.Popen(command)
     except OSError as exc:
         return {"ok": False, "message": f"打开浏览器失败：{exc}"}
 
+    _LOGIN_WINDOWS[host] = proc
     return {
         "ok": True,
         "host": host,
-        "message": f"已打开浏览器窗口，登录 {host} 后请**关闭这个窗口**再回来抓取",
+        "pid": proc.pid,
+        "message": f"已打开浏览器窗口，登录 {host} 后关闭这个窗口，程序会自动继续",
     }
+
+
+def login_window(url: str) -> dict:
+    """登录窗口还开着吗？关掉之后 Cookie 有没有落下来？
+
+    界面据此判断"用户操作完了"，然后自动把刚才失败的任务重跑一遍——
+    不需要用户登录完再回去点一次"重试"。
+    """
+    host = urlparse(url).netloc or "default"
+    proc = _LOGIN_WINDOWS.get(host)
+    pid = proc.pid if proc is not None else None
+    running = bool(proc is not None and proc.poll() is None)
+    if proc is not None and not running:
+        _LOGIN_WINDOWS.pop(host, None)
+    return {"host": host, "running": running, "pid": pid, "has_cookie": has_login(host)}
+
+
+def _load_health() -> dict:
+    import json
+
+    try:
+        with open(HEALTH_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_health(data: dict) -> None:
+    import json
+
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(HEALTH_FILE, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=1)
+    except OSError:
+        pass
+
+
+def record_health(url: str, ok: bool | None = None, need_login: bool | None = None) -> None:
+    """记一笔：这次成功了吗？这次是不是被要求登录了？"""
+    host = urlparse(url).netloc or ""
+    if not host:
+        return
+    data = _load_health()
+    entry = data.get(host) or {}
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    if need_login:
+        entry["need_login_at"] = stamp
+    if ok:
+        entry["last_ok_at"] = stamp
+        entry.pop("need_login_at", None)
+    data[host] = entry
+    _save_health(data)
+
+
+def health() -> dict:
+    """每个站点的会话状态，"需要重登"的会被界面标出来。"""
+    data = _load_health()
+    for host in list(_LOGIN_WINDOWS):
+        data.setdefault(host, {})["window_open"] = _LOGIN_WINDOWS[host].poll() is None
+    return data
 
 
 def sessions() -> list[dict]:
@@ -146,6 +219,14 @@ def sessions() -> list[dict]:
         if not os.path.isdir(folder) or ".removed-" in name:
             continue
         found.append({"host": name, "logged_in": has_login(name)})
+    status = _load_health()
+    for item in found:
+        extra = status.get(item["host"]) or {}
+        item.update({
+            "need_login": bool(extra.get("need_login_at")),
+            "need_login_at": extra.get("need_login_at"),
+            "last_ok_at": extra.get("last_ok_at"),
+        })
     return found
 
 
@@ -206,7 +287,7 @@ def cleanup_temp_profiles(keep_current: bool = True) -> dict:
 def storage_report() -> dict:
     import tempfile
 
-    from .paths import APP_DIR
+    from .paths import APP_DIR, STATE_DIR
 
     out_dir = os.path.join(APP_DIR, "out")
     state_dir = os.path.join(APP_DIR, ".state")

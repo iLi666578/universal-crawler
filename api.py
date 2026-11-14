@@ -38,6 +38,9 @@ import yaml as _yaml
 from core.runner import run as run_crawl
 from core.session import (
     clear_session,
+    health as session_health,
+    login_window,
+    record_health,
     cleanup_temp_profiles,
     open_login,
     profile_for_url,
@@ -62,7 +65,7 @@ except Exception:
 
 WEB_INDEX = os.path.join(WEB_DIR, "index.html")
 
-app = FastAPI(title="crawl", version="0.3.2")
+app = FastAPI(title="crawl", version="0.3.3")
 
 # 允许直接用 file:// 打开 index.html 调试，线上可以收紧
 app.add_middleware(
@@ -212,6 +215,7 @@ def _worker(job_id: str, path: str, req: RunRequest) -> None:
         if blocked and not result.get("written"):
             # 明确被拦、或者接口取不到东西，就不能显示"完成"——
             # 空白表格配上 100% 进度条是最误导人的状态
+            job["blocked"] = blocked
             job["error"] = _describe(blocked)
             job["status"] = "error"
         else:
@@ -416,9 +420,15 @@ def _universal_worker(job_id: str, req: DiscoverRequest) -> None:
         )
 
         if not result.get("ok"):
+            blocked = result.get("blocked")
+            job["blocked"] = blocked
             job["error"] = result.get("reason") or "没能从页面上识别出列表"
             job["status"] = "error"
+            # 记一笔"这个站需要登录"，界面上就能标出来，而不是让用户自己记
+            record_health(req.url, need_login=bool(blocked and blocked.get("kind") == "login"))
             return
+
+        record_health(req.url, ok=True)
 
         rows = result["rows"]
         columns = result["columns"]
@@ -477,6 +487,12 @@ def session_login(req: LoginRequest) -> dict:
     """打开一个可见浏览器窗口，让用户自己登录。"""
     url = _normalize_url(req.url)
     return open_login(url)
+
+
+@app.get("/api/session/wait")
+def session_wait(url: str) -> dict:
+    """登录窗口关了吗？界面轮询这个，关了就自动把刚才的任务重跑一遍。"""
+    return login_window(_normalize_url(url))
 
 
 @app.get("/api/sessions")
@@ -620,6 +636,7 @@ def get_job(job_id: str) -> dict:
         "status": job["status"],
         "progress": job["progress"],
         "result": job["result"],
+        "blocked": job.get("blocked"),
         "error": job["error"],
         "row_count": len(job["rows"]),
     }

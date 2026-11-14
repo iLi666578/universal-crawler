@@ -255,17 +255,27 @@ python tools/probe_embedded.py    # 66 项：内嵌识别、JSON:API、嵌套卡
 python tools/probe_budget.py      # 13 项：请求预算、冷却、Retry-After
 python tools/probe_blocked_rules.py  # 11 项：拦截判定（登录墙 / WAF / 误报）
 python tools/probe_adapter.py     # 34 项：存成适配器、三种来源、时间与地址、删文件名校验
+python tools/probe_session.py     # 11 项：会话健康、待重登标记、目录隔离
 ```
 
-### 要登录才能看的站点
+### 要登录才能看的站点：登录一次，自动继续
 
-点「需要登录？先打开登录窗口」，程序会用**独立于你日常浏览器的配置目录**打开一个窗口。
-你在里面正常登录，关掉窗口，之后抓取就会自动带上这份登录态。
+抓到登录墙时，错误框里会多一个按钮：**「打开登录窗口，登录后自动继续」**。
+
+点它 → 用**独立于你日常浏览器**的配置目录开一个窗口 → 你在里面登录 →
+**直接关掉窗口** → 程序检测到窗口关闭，自动把刚才那次抓取重跑一遍。
+你不用回去再点一次「重试」。
 
 - 每个域名一个独立目录，存在 `.browser/<域名>/`，互不干扰
 - 不读你日常浏览器的 Cookie，也不用手动粘贴 Cookie 字符串
-- 界面上会显示该站点的登录状态；`DELETE /api/session/<域名>` 可以退出登录
-- 登录窗口没关之前不要去抓取，配置目录被占用会失败
+- 只在**确认是被登录墙挡住**时才给这个按钮（风控、403 点了也没用，不给假希望）
+- 关窗 5 秒内不判定，避免窗口还没起来就误判成"已关闭"
+- 站点有"待重登"记录时，打开界面会提醒一次；成功抓一次就自动清掉
+- `DELETE /api/session/<域名>` 可以退出登录
+
+相关接口：`POST /api/session/login`（开窗口）、
+`GET /api/session/wait?url=`（窗口关了吗、Cookie 有没有落下来，界面每 1.2 秒轮询一次）。
+登录态存在 `.state/sessions.json` 里（时间戳，不存任何凭据）。
 
 ### 翻页
 
@@ -808,6 +818,7 @@ DELETE /api/adapters/<文件名>  删掉一个适配器（只删 yaml，不动 C
 POST /api/jobs                用适配器采集 {adapter, pages, append, dedupe, images}
 POST /api/discover            通用抓取 {url, pages, images}
 POST /api/session/login       打开登录窗口 {url}
+GET  /api/session/wait        登录窗口关了吗 {url} → running/has_cookie/pid
 GET  /api/session/check?url=  这个站点有没有登录态
 GET  /api/sessions            已建立会话的站点
 DELETE /api/session/{host}    退出登录

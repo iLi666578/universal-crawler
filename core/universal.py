@@ -44,8 +44,17 @@ def _kill_tree(pid: int) -> None:
 
 
 def _profile_path(profile: str | None, visible: bool) -> str:
-    """登录过的站点用专属配置目录，否则按进程复用。"""
+    """登录过的站点用专属配置目录，否则按进程复用。
+
+    注意：`profile` 是 `profile_for_url()` 已经拼好的**完整目录**。
+    早先这里直接丢给 `profile_dir()`，而它把入参当"站点名"再 sanitize 一次，
+    结果在 `.browser/` 下多出一个 `D__pachong_.browser_www.zhihu.com` 这种怪目录——
+    登录窗口用的是 `www.zhihu.com`，渲染用的却是那个空目录，于是"登录了还是抓不到"。
+    """
     if profile:
+        if os.path.isabs(profile):
+            os.makedirs(profile, exist_ok=True)
+            return profile
         return profile_dir(profile)
     suffix = "visible" if visible else "profile"
     path = os.path.join(tempfile.gettempdir(), f"crawl-{suffix}-{os.getpid()}")
