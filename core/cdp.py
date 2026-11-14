@@ -394,6 +394,56 @@ def _collect(ws, start: int, accept, wait: float) -> tuple[list[str], bool]:
     return [], saw
 
 
+def grab_json_initial(
+    url: str,
+    profile_dir: str,
+    headed: bool = False,
+    wait: float = 8.0,
+    timeout: float = 35.0,
+) -> list[str] | None:
+    """打开页面，把它首屏自己发的 JSON 请求全截下来。
+
+    有些站（MSN、不少资讯流）HTML 里一个字都没有，渲染也永远是空的——
+    因为正文是前端拿到接口数据后才画的。但那些接口对匿名开放，
+    让页面自己发一次，我们把响应收下来就行。
+
+    必须在**导航之前**挂 hook（`Page.addScriptToEvaluateOnNewDocument`）：
+    页面一加载就把请求发完了，事后再注入什么都抓不到。
+
+    返回：截到的响应体列表；浏览器起不来返回 None（和"跑了但没截到"分开）。
+    """
+    with _session("about:blank", profile_dir, headed) as ws:
+        if ws is None:
+            return None
+
+        _rpc(ws, 9201, "Page.enable", {})
+        hook = _rpc(ws, 9202, "Page.addScriptToEvaluateOnNewDocument",
+                    {"source": _CAPTURE_JS}, timeout=10)
+        if hook is None:
+            return []
+        _rpc(ws, 9203, "Page.navigate", {"url": url}, timeout=15)
+
+        _wait_ready(ws, timeout)
+
+        # 首屏常常连着发好几个请求，等到数量不再增长再收
+        last = -1
+        stable = 0
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            time.sleep(0.5)
+            now = _eval(ws, CAUGHT_LEN)
+            now = int(now) if isinstance(now, (int, float)) else 0
+            stable = stable + 1 if now == last else 0
+            last = now
+            if now and stable >= 2:
+                break
+
+        if not last:
+            return []
+        chunk = _eval(ws, "window.__caught.map(c => c.body)", timeout=25)
+        return [item for item in chunk if isinstance(item, str)] if isinstance(chunk, list) else []
+
+
 def grab_json_pages(
     url: str,
     profile_dir: str,

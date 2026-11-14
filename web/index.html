@@ -1310,6 +1310,7 @@
         same_content: '翻页之后没有出现新内容',
         api_empty: '翻页接口这次没返回商品（有的站点第 1 页之后要登录或限流），只拿到首屏的 ' + actual + ' 页',
         single_page: '这一页只有一屏（帖子/详情页），没有下一页可翻',
+        api_snapshot: '数据来自页面自己发的接口，这次只取到这一屏',
         no_browser: '要翻页得用浏览器点「下一页」，但浏览器没能打开，只拿到首屏的 ' + actual + ' 页',
       };
       let text = reasons[result.stopped_reason] || ('设定了 ' + requested + ' 页，实际只抓了 ' + actual + ' 页');

@@ -80,6 +80,7 @@ python cli.py run adapters/val_qq_news.yaml           # 跑全量，写 out/*.cs
 | 个人导航站（空壳 + data.js） | 198 条，直连 0.6~3s |
 | 淘宝活动页（空壳 + 懒加载） | 18 条，渲染 3.4s |
 | 校友圈论坛（Flarum 帖子页） | 1 条，接口 1~3s（不走浏览器） |
+| MSN 资讯流（空壳 + 页面接口） | 19 条，截包约 10s |
 
 ### 数据藏在内嵌 JSON 里的页面
 
@@ -182,6 +183,35 @@ python cli.py run adapters/val_qq_news.yaml           # 跑全量，写 out/*.cs
 
 一个请求（1~3 秒）比开浏览器快一个量级，也不受静态资源慢的影响。
 
+### 页面是空的、渲染也是空的：截它自己的接口
+
+MSN 这类资讯站，HTML 里一个字都没有（19 KB 全是配置），真实浏览器打开也永远是白屏——
+因为正文要等前端拿到接口数据后才画。实测在无头 Chromium 里等 20 秒，`innerText` 仍是 0。
+
+但它在加载时会发几个公开接口，文章就在里面。所以空壳页在「DOM 没认出来」时，
+先让页面自己把这些请求发一遍，我们把响应截下来：
+
+- 导航前挂 `fetch` / XHR 钩子（`Page.addScriptToEvaluateOnNewDocument`），
+  事后再注入就来不及了——请求已经发完了；
+- 收完所有 JSON 响应，逐个跑识别器，取条数最多的那个；
+- 结果标 `api_snapshot`：这一屏就是一次快照，不翻页。
+
+实测 `msn.cn/zh-cn/gaming/ai`：**10 秒左右、19 条**，列是
+标题 / 作者 / 编号 / 时间 / 摘要 / 链接 / 图片，作者是原始出处（格隆汇、界面新闻…）。
+
+这条路**不提供「存为适配器」**：接口地址带 `User`、`activityId` 这类会话参数，
+存下来下次就失效了。
+
+### 资讯流的嵌套卡片：sections → subSections → cards → subCards
+
+同一类站的数据常包成好几层：外层 card 只有 `type` 和 `subCards`，没有标题，
+内层 `subCards` 里才是文章。原来的扫描会把外层当成"没有数据的数组"，
+而内层往往只有 1~2 条，够不到「至少 3 条」的门槛。
+
+现在多扫一遍**叶子记录**：容器多深都往下拆，只要有 `title` 和 `url`/`id` 就算一条；
+`images[0].url` 压成图片地址，`provider.name` 压成作者（机构名）。
+只在条数明显更多时才采用，普通列表不会被抢掉。
+
 ## JSON:API：一层 attributes 把所有字段挡住了
 
 Flarum、Drupal、Ember 这类站把数据包成 JSON:API：每个资源是
@@ -216,7 +246,7 @@ Flarum、Drupal、Ember 这类站把数据包成 JSON:API：每个资源是
 推荐流当成第 2 页塞进表格。页间隔 2 秒，已经是正常人翻页的速度。
 
 ```bash
-python tools/probe_embedded.py    # 57 项：内嵌识别、JSON:API、论坛接口、误判防护
+python tools/probe_embedded.py    # 66 项：内嵌识别、JSON:API、嵌套卡片、论坛接口、误判防护
 python tools/probe_budget.py      # 13 项：请求预算、冷却、Retry-After
 python tools/probe_adapter.py     # 34 项：存成适配器、三种来源、时间与地址、删文件名校验
 ```

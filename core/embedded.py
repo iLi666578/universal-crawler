@@ -44,15 +44,18 @@ FIELD_KEYS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("链接", ("landurl", "detailurl", "producturl", "itemurl", "wareurl", "jumpurl",
               "clickurl", "url", "link", "href")),
     ("图片", ("imageurl", "imgurl", "mainimage", "spuimage", "smallimage", "picurl",
-              "image", "cover", "thumbnail", "img", "pic")),
+              "image", "images", "cover", "thumbnail", "thumbnails", "pictures",
+              "photos", "img", "pic")),
     ("店铺", ("shopname", "storename", "sellername", "vender", "vendor", "store", "shop")),
-    ("作者", ("author", "username", "displayname", "nickname", "writername", "user")),
+    ("作者", ("author", "username", "displayname", "nickname", "writername",
+              "provider", "source", "user")),
     ("时间", ("onshelvestime", "publishtime", "pubtime", "createtime", "createdat",
-              "updatetime", "updatedat", "publishedat", "adddate", "addtime",
-              "timestamp", "date", "time")),
+              "updatetime", "updatedat", "publishedat", "publisheddatetime",
+              "adddate", "addtime", "timestamp", "date", "time")),
     ("编号", ("skuid", "goodsid", "productid", "itemid", "wareid", "id", "spuid")),
-    ("摘要", ("desc", "description", "summary", "intro", "brief", "excerpt",
-              "contenthtml", "content", "body", "text", "remark", "note", "comment")),
+    ("摘要", ("desc", "description", "summary", "abstract", "intro", "brief",
+              "excerpt", "contenthtml", "content", "body", "text", "remark",
+              "note", "comment")),
 )
 
 COLUMN_ORDER = ("标题", "作者", "价格", "店铺", "编号", "时间", "摘要", "链接", "图片")
@@ -347,6 +350,83 @@ def from_jsonapi(payload: Any) -> dict | None:
     }
 
 
+# ---------------------------------------------------------------- 嵌套卡片
+
+# 资讯流常把文章再包一层：`sections[].subSections[].cards[].subCards[]`。
+# 外层 card 只有 type / subCards，没有标题，`_walk` 会把它当成"没有数据的数组"；
+# 真正的文章在内层，而内层常常只有 1~2 条，够不到 MIN_RECORDS。
+# 所以补一遍"拆容器、只留叶子记录"的扫描：容器多深都行，只要有标题和地址。
+
+_LEAF_TITLE_KEYS = ("title", "headline", "name", "subject")
+_LEAF_URL_KEYS = ("url", "link", "href", "id")
+_LEAF_IMAGE_KEYS = ("images", "image", "pictures", "photos", "thumbnails")
+
+
+def _is_leaf(item: dict) -> bool:
+    has_title = any(isinstance(item.get(k), str) and item.get(k) for k in _LEAF_TITLE_KEYS)
+    has_url = any(item.get(k) for k in _LEAF_URL_KEYS)
+    return has_title and has_url
+
+
+def _squash(item: dict) -> dict:
+    """把 `images[0].url`、`provider.name` 这类嵌套值压平。
+
+    只压一层：列表取第一个 url，字典取 name/title。再深的值本来也没法进表格。
+    """
+    out: dict = {}
+    for key, value in item.items():
+        if isinstance(value, (str, int, float, bool)):
+            out[key] = value
+        elif isinstance(value, list) and value and isinstance(value[0], dict):
+            if key.lower() in _LEAF_IMAGE_KEYS:
+                url = next((x.get("url") for x in value if isinstance(x, dict) and x.get("url")), None)
+                if url:
+                    out[key] = url
+        elif isinstance(value, dict):
+            name = value.get("name") or value.get("title") or value.get("displayName")
+            if isinstance(name, str) and name:
+                out[key] = name
+    return out
+
+
+def _leaves_of(items: list, depth: int = 0) -> list[dict]:
+    """把一个列表里的所有"叶子记录"挖出来，按 id/url 去重。"""
+    if depth > MAX_DEPTH:
+        return []
+    out: list[dict] = []
+    seen: set = set()
+    for item in items[:200]:
+        if isinstance(item, dict):
+            if _is_leaf(item):
+                record = _squash(item)
+                key = record.get("id") or record.get("url") or record.get("link") or record.get("title")
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(record)
+                continue
+            for value in item.values():
+                if isinstance(value, list):
+                    out.extend(_leaves_of(value, depth + 1))
+        elif isinstance(item, list):
+            out.extend(_leaves_of(item, depth + 1))
+    return out
+
+
+def _walk_leaf_groups(obj: Any, path: str, out: list, depth: int = 0) -> None:
+    if depth > MAX_DEPTH:
+        return
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            _walk_leaf_groups(value, f"{path}.{key}" if path else str(key), out, depth + 1)
+    elif isinstance(obj, list):
+        leaves = _leaves_of(obj)
+        if MIN_RECORDS <= len(leaves) <= MAX_RECORDS:
+            out.append((path, leaves))
+        for index, value in enumerate(obj[:60]):
+            _walk_leaf_groups(value, f"{path}[{index}]", out, depth + 1)
+
+
 def pick(html: str) -> dict | None:
     """扫一遍页面里所有内嵌 JSON，返回最像「记录列表」的那一个。"""
     best: dict | None = None
@@ -385,6 +465,17 @@ def from_payload(payload: Any) -> dict | None:
         if candidate is None:
             continue
         if best is None or candidate["score"] > best["score"]:
+            best = candidate
+
+    # 再扫一遍嵌套卡片。只在明显更多时才换，避免把正常的列表抢掉：
+    # 京东那种一条商品一个对象的接口，两种扫法条数一样，不会换。
+    groups: list[tuple[str, list]] = []
+    _walk_leaf_groups(payload, "", groups)
+    for path, items in groups:
+        candidate = _judge(path, items)
+        if candidate is None:
+            continue
+        if best is None or candidate["count"] > max(best["count"] + 2, best["count"] * 1.5):
             best = candidate
     return best
 

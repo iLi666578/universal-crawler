@@ -325,7 +325,41 @@ def main() -> None:
     check("帖子没标题时用正文开头顶上",
           bool(got) and got["mapping"].get("标题") == "contentHtml")
 
-    print("[12] 论坛接口地址识别")
+    print("[12] 嵌套卡片（资讯流）")
+    def card(i):
+        return {"id": f"AA{i}", "type": "article", "title": f"第 {i} 条新闻标题",
+                "abstract": f"第 {i} 条的摘要正文", "url": f"https://www.msn.cn/a{i}",
+                "publishedDateTime": "2026-11-13T08:23:05Z",
+                "images": [{"url": f"https://img.example.com/{i}.jpg", "width": 720}],
+                "provider": {"id": "P1", "name": "格隆汇"}}
+
+    feed = {"nextPageUrl": "/next",
+            "sections": [{"subSections": [{"cards": [
+                {"type": "infopane", "subCards": [card(1)]},
+                {"type": "infopane", "subCards": [card(2), card(3)]},
+            ]}]}]}
+    nested = embedded.from_payload(json.dumps(feed, ensure_ascii=False))
+    check("容器拆开后认出 3 条", nested is not None and nested["count"] == 3,
+          "" if not nested else str(nested["count"]))
+    if nested:
+        check("标题来自内层卡片", nested["mapping"].get("标题") == "title")
+        check("摘要认 abstract", nested["mapping"].get("摘要") == "abstract")
+        check("时间认 publishedDateTime", nested["mapping"].get("时间") == "publishedDateTime")
+        check("作者取 provider.name", nested["mapping"].get("作者") == "provider")
+        check("图片取列表里第一个 url", nested["mapping"].get("图片") == "images")
+        rows = embedded.build_rows(nested["records"], nested["mapping"],
+                                   "https://www.msn.cn/zh-cn/gaming/ai")
+        check("图片是字符串不是对象", rows[0]["图片"].startswith("https://img.example.com/1.jpg"),
+              rows[0]["图片"])
+        check("作者是机构名", rows[0].get("作者") == "格隆汇", str(rows[0].get("作者")))
+
+    plain = {"data": [{"id": str(i), "title": f"商品 {i} 名称", "url": f"https://x.com/{i}"}
+                      for i in range(4)]}
+    flat = embedded.from_payload(json.dumps(plain, ensure_ascii=False))
+    check("普通列表仍是 4 条（没被新逻辑改动）",
+          flat is not None and flat["count"] == 4, "" if not flat else str(flat["count"]))
+
+    print("[13] 论坛接口地址识别")
     # 页面里的 apiUrl 是转义过的（斜杠前带反斜杠）。用 chr(92) 拼出来，
     # 免得测试代码本身被多层转义规则搞乱——第一版就是转义在传递中被吃掉，
     # 夹具变成了一串斜杠，断言反而「对」得莫名其妙。

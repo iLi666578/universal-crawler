@@ -278,6 +278,54 @@ def _from_platform_api(html: str, url: str, fetcher: Fetcher) -> dict | None:
     return None
 
 
+def _from_captured_apis(
+    url: str,
+    html: str,
+    profile: str | None,
+    visible: bool,
+    budget: Budget | None = None,
+) -> dict | None:
+    """空壳页的最后一条路：让页面自己发请求，我们把 JSON 截下来。
+
+    MSN 这类站 HTML 里一个字都没有，渲染也是白屏——正文是前端拿到接口数据后
+    才画的。但那些接口对匿名开放，让页面自己发一次就能拿到原始数据，
+    比解析一个永远不会出现的 DOM 靠得住。
+    """
+    from .discover import embedded_result
+    from .embedded import from_payload
+
+    if budget is not None:
+        budget.acquire()   # 开浏览器本身也是一次页面请求
+
+    payloads = cdp.grab_json_initial(url, _profile_path(profile, visible), headed=visible)
+    if not payloads:
+        return None
+
+    best: dict | None = None
+    for body in payloads:
+        found = from_payload(body)
+        if not found or found["count"] < 3:
+            continue
+        if best is None or found["count"] > best["count"]:
+            best = found
+    if best is None:
+        return None
+
+    soup = BeautifulSoup(html, "lxml")
+    name = ""
+    if soup.title and soup.title.get_text(strip=True):
+        name = soup.title.get_text(strip=True)[:40]
+
+    result = embedded_result(best, url, name=name)
+    result["items_selector"] = "页面接口 · " + (best["path"] or "JSON")
+    result["single_page_only"] = True
+    result["stop_reason"] = "api_snapshot"
+    # 接口地址里常带会话参数（User / activityId），存成适配器下次就失效了
+    result["adapter_savable"] = False
+    result["adapter_note"] = "数据来自页面自己发的接口（地址带会话参数），存成适配器下次会失效"
+    return result
+
+
 def _worth_rendering(result: dict) -> bool:
     """DOM 结果小到不像正文时，值得再渲染一次看看。"""
     if not result.get("ok"):
@@ -403,7 +451,7 @@ def _crawl_embedded(
 
     if max_pages > 1 and result.get("single_page_only"):
         # 详情页（一个帖子 + 它的回复）没有"下一页"，说清楚比空转好
-        stopped_reason = "single_page"
+        stopped_reason = result.get("stop_reason") or "single_page"
     elif max_pages > 1:
         # 首屏之外的数据由 XHR 给，DOM 里没有。让浏览器点「下一页」，
         # 把响应截下来，再用同一个识别器解析——比回头解析渲染后的卡片稳。
@@ -548,6 +596,15 @@ def _crawl(
             if platform:
                 emit("extracted", rows=platform["count"], pages=0, url=url)
                 result = platform
+
+    # DOM 一条都没认出来时，先让页面自己发接口——比渲染快，也更接近原始数据。
+    # MSN 这类站 HTML 是空的、渲染也是白屏，只有接口里有正文。
+    if shell and not result.get("ok") and not result.get("single_page_only"):
+        captured = _from_captured_apis(url, html, profile, visible, fetcher.budget)
+        if captured:
+            emit("extracted", rows=captured["count"], pages=0, url="（页面接口）")
+            result = captured
+            method = "browser"
 
     # 空壳页即使"识别成功"也不可信——那几条多半是导航、工具栏、分类入口。
     # 渲染一次，和现有结果比，谁更像正文用谁（渲染很慢，只在空壳页上做）。
