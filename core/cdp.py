@@ -12,9 +12,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
+import threading
 import time
 import urllib.request
 from contextlib import contextmanager
@@ -29,9 +31,28 @@ MAX_HTML = 24 * 1024 * 1024
 NEXT_WORDS = ("下一页", "下页", "加载更多", "查看更多", "展开更多", "next", "load more", "show more", "older")
 
 
+# 同时最多开几个浏览器。批量和翻页都会开，不设上限的话内存和风控都会崩。
+_BROWSER_SLOTS = threading.Semaphore(max(1, int(os.environ.get("CRAWL_BROWSER_SLOTS", "3"))))
+
+
+@contextlib.contextmanager
+def browser_slot():
+    """占一个浏览器名额；拿不到就排队，不是失败。"""
+    _BROWSER_SLOTS.acquire()
+    try:
+        yield
+    finally:
+        _BROWSER_SLOTS.release()
+
+
 @contextmanager
 def _session(url: str, profile_dir: str, headed: bool, launch_timeout: float = 15.0):
     """起浏览器 → 连上 CDP → 用完杀掉整棵进程树。"""
+    with browser_slot():
+        yield from _session_impl(url, profile_dir, headed, launch_timeout)
+
+
+def _session_impl(url: str, profile_dir: str, headed: bool, launch_timeout: float = 15.0):
     browser = find_browser()
     if not browser:
         yield None

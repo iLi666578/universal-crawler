@@ -217,6 +217,25 @@ MSN 这类资讯站，HTML 里一个字都没有（19 KB 全是配置），真�
 `images[0].url` 压成图片地址，`provider.name` 压成作者（机构名）。
 只在条数明显更多时才采用，普通列表不会被抢掉。
 
+## 批量抓取：多个网址同时跑
+
+点「批量」，一行一个网址（最多 50 个），选并发数（默认 3），开始。
+
+**每个站点单独一个 CSV**，界面上一行一个站：域名、条数、耗时、查看 / 下载。
+失败的站单独标红并显示原因，不影响其他站。
+
+几条设计上的取舍：
+
+- **同一站点串行，不同站点并发。** 同一个站开两个任务只会更快被风控，跨站并发才是收益。
+- **浏览器另有一道闸门**，默认最多同时 3 个（`CRAWL_BROWSER_SLOTS` 可改）。
+  即使并发调到 5，需要浏览器的任务也会排队——五个 Edge 同时跑，内存先撑不住。
+- **请求预算按整批算**（默认 900 次/小时），不是每个任务各算一份。
+  否则 5 个任务并发等于 5 倍流量，很容易踩到限流。
+- 每个任务用**独立的临时浏览器配置目录**（`crawl-<pid>-<线程号>`）。
+  早先共用同一个目录，两个浏览器任务必然互相踢掉。
+
+实测：澎湃（12 条）+ IT之家（262 条）+ 少数派（10 条）并发跑，**4 秒全部完成**。
+
 ## JSON:API：一层 attributes 把所有字段挡住了
 
 Flarum、Drupal、Ember 这类站把数据包成 JSON:API：每个资源是
@@ -817,6 +836,8 @@ POST /api/adapters            把识别结果存成适配器
 DELETE /api/adapters/<文件名>  删掉一个适配器（只删 yaml，不动 CSV/图片）
 POST /api/jobs                用适配器采集 {adapter, pages, append, dedupe, images}
 POST /api/discover            通用抓取 {url, pages, images}
+POST /api/batch               批量抓取 {urls, pages, concurrency}
+GET  /api/batch/{id}          批量进度（逐站状态 / 条数 / CSV 路径）
 POST /api/session/login       打开登录窗口 {url}
 GET  /api/session/wait        登录窗口关了吗 {url} → running/has_cookie/pid
 GET  /api/session/check?url=  这个站点有没有登录态

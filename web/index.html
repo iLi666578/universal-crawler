@@ -369,6 +369,33 @@
   td.snippet{max-width:420px;white-space:normal;line-height:1.55;color:var(--text)}
   td.snippet mark{background:#FFE08A;color:#5A4300;padding:0 2px;border-radius:2px}
   td.hit-link a{white-space:nowrap}
+  /* ---------- 批量抓取 ---------- */
+  .batch-row{align-items:flex-start}
+  .batch-row textarea{
+    width:100%;min-height:96px;padding:9px 11px;border:1px solid var(--border);
+    border-radius:8px;background:var(--surface);color:var(--text);resize:vertical;
+    font-family:var(--mono);font-size:12.5px;line-height:1.7;
+  }
+  .batch-row textarea:focus{outline:none;border-color:var(--accent)}
+  .batch-row .field{flex:0 0 auto}
+  .batch-row .field select{min-width:72px}
+  .batch-row .btn.primary{align-self:flex-start;margin-top:22px}
+  .batch-box{border:1px solid var(--border);border-radius:10px;background:var(--surface);overflow:hidden}
+  .batch-head{display:flex;gap:10px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--border);
+    font-size:12.5px;color:var(--muted);background:var(--sidebar)}
+  .batch-list{display:flex;flex-direction:column}
+  .batch-item{display:flex;gap:10px;align-items:center;padding:9px 14px;border-bottom:1px solid var(--border);
+    font-size:13px}
+  .batch-item:last-child{border-bottom:none}
+  .batch-item .host{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+    font-family:var(--mono);font-size:12.5px}
+  .batch-item .status{color:var(--muted);font-size:12.5px;white-space:nowrap}
+  .batch-item.done .status{color:var(--accent)}
+  .batch-item.error .status{color:var(--danger)}
+  .batch-item .err{flex:1;min-width:0;color:var(--danger);font-size:12px;overflow:hidden;
+    text-overflow:ellipsis;white-space:nowrap}
+  .batch-item .ops{display:flex;gap:8px;white-space:nowrap}
+
 </style>
 </head>
 <body>
@@ -455,7 +482,7 @@
           </div>
         </header>
 
-        <section class="controls">
+        <section class="controls" id="uSingleRow">
           <label class="field grow">
             <span>网页地址</span>
             <input id="urlInput" type="text" placeholder="https://example.com/news" autocomplete="off" spellcheck="false">
@@ -473,6 +500,31 @@
             <span>下载图片</span>
           </label>
           <button class="btn primary" id="uRunBtn">开始抓取</button>
+          <button class="btn ghost" id="uBatchToggle" title="一次贴多个网址，逐站抓、逐站出 CSV">批量</button>
+        </section>
+
+        <section class="controls batch-row hidden" id="uBatchRow">
+          <label class="field grow">
+            <span>多个网址（每行一个，最多 50 个）</span>
+            <textarea id="urlBatchInput" spellcheck="false"
+              placeholder="https://www.thepaper.cn/&#10;https://www.ithome.com/&#10;https://www.bilibili.com/v/popular/all"></textarea>
+          </label>
+          <label class="field">
+            <span>并发</span>
+            <select id="uBatchConcurrency">
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="3" selected>3</option>
+              <option value="4">4</option>
+              <option value="5">5</option>
+            </select>
+          </label>
+          <button class="btn primary" id="uBatchRunBtn">开始批量</button>
+        </section>
+
+        <section class="batch-box hidden" id="uBatchBox">
+          <div class="batch-head"><span id="uBatchSummary">准备中…</span></div>
+          <div class="batch-list" id="uBatchList"></div>
         </section>
 
         <div class="login-row">
@@ -1549,6 +1601,136 @@
         setTimeout(() => { replay(); }, 500);
       } catch (err) { /* 轮询抖动，下一轮再说 */ }
     }, 1200);
+  }
+
+  /* ---------------- 批量抓取 ---------------- */
+
+  let batchTimer = null;
+  let batchOpen = false;
+
+  function toggleBatch(on) {
+    batchOpen = on === undefined ? !batchOpen : on;
+    $('uBatchToggle').textContent = batchOpen ? '单个' : '批量';
+    show($('uSingleRow'), !batchOpen);
+    show($('uBatchRow'), batchOpen);
+    if (!batchOpen) show($('uBatchBox'), false);
+  }
+
+  async function startBatch() {
+    const raw = $('urlBatchInput').value
+      .split('\n').map((line) => line.trim()).filter(Boolean);
+    if (!raw.length) { $('urlBatchInput').focus(); return; }
+    if ($('uBatchRunBtn').disabled) return;
+
+    $('uBatchRunBtn').disabled = true;
+    $('uBatchRunBtn').textContent = '抓取中…';
+    show($('uBatchBox'), true);
+    $('uBatchList').innerHTML = '';
+    $('uBatchSummary').textContent = '正在提交 ' + raw.length + ' 个网址…';
+
+    try {
+      const res = await fetch(API + '/api/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          urls: raw,
+          pages: parseInt($('uPagesInput').value, 10) || 1,
+          visible: $('visibleInput').checked,
+          images: $('uImagesInput').checked,
+          concurrency: parseInt($('uBatchConcurrency').value, 10) || 3,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || '批量任务创建失败');
+      pollBatch(data.batch_id);
+    } catch (err) {
+      $('uBatchSummary').textContent = '提交失败：' + err.message;
+      $('uBatchRunBtn').disabled = false;
+      $('uBatchRunBtn').textContent = '开始批量';
+    }
+  }
+
+  function pollBatch(batchId) {
+    clearTimeout(batchTimer);
+    batchTimer = setTimeout(async () => {
+      try {
+        const res = await fetch(API + '/api/batch/' + batchId);
+        const batch = await res.json();
+        if (!res.ok) throw new Error(batch.detail || '批量状态查询失败');
+        renderBatch(batch);
+        if (batch.status === 'done') {
+          $('uBatchRunBtn').disabled = false;
+          $('uBatchRunBtn').textContent = '再跑一次';
+          return;
+        }
+        pollBatch(batchId);
+      } catch (err) {
+        $('uBatchSummary').textContent = '查询失败：' + err.message;
+        $('uBatchRunBtn').disabled = false;
+        $('uBatchRunBtn').textContent = '重试';
+      }
+    }, 1000);
+  }
+
+  function renderBatch(batch) {
+    const ok = batch.items.filter((item) => item.status === 'done').length;
+    $('uBatchSummary').textContent =
+      '完成 ' + batch.done + ' / ' + batch.total
+      + '（成功 ' + ok + '）· 并发 ' + batch.concurrency;
+
+    const list = $('uBatchList');
+    list.innerHTML = '';
+    batch.items.forEach((item) => {
+      const row = document.createElement('div');
+      row.className = 'batch-item ' + item.status;
+
+      const host = document.createElement('span');
+      host.className = 'host';
+      host.textContent = item.host;
+      host.title = item.url;
+      row.append(host);
+
+      const status = document.createElement('span');
+      status.className = 'status';
+      if (item.status === 'done') status.textContent = item.rows + ' 条 · ' + item.elapsed + 's';
+      else if (item.status === 'error') status.textContent = '失败';
+      else if (item.status === 'running') status.textContent = '抓取中…';
+      else status.textContent = '排队中';
+      row.append(status);
+
+      const ops = document.createElement('span');
+      ops.className = 'ops';
+      if (item.status === 'done') {
+        const view = document.createElement('button');
+        view.className = 'btn link';
+        view.textContent = '查看';
+        view.onclick = () => openBatchItem(item);
+        const csv = document.createElement('a');
+        csv.className = 'btn link';
+        csv.textContent = 'CSV';
+        csv.href = API + '/api/jobs/' + item.job_id + '/csv';
+        csv.setAttribute('download', '');
+        ops.append(view, csv);
+      } else if (item.status === 'error' && item.error) {
+        const tip = document.createElement('span');
+        tip.className = 'err';
+        tip.textContent = item.error;
+        tip.title = item.error;
+        row.append(tip);
+      }
+      row.append(ops);
+      list.append(row);
+    });
+  }
+
+  async function openBatchItem(item) {
+    const res = await fetch(API + '/api/jobs/' + item.job_id);
+    const job = await res.json();
+    if (!res.ok) { toast('这个任务的结果读不到了'); return; }
+    const r = job.result || {};
+    show($('uResultBox'), true);
+    await renderTableFromJob(item.job_id, r.columns || [], [], r);
+    $('uResultBox').scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
   /* ---------------- 登录态 ---------------- */
@@ -2946,6 +3128,8 @@
 
   $('quickCard').onclick = openUniversal;
   $('uRunBtn').onclick = startUniversal;
+  $('uBatchToggle').onclick = () => toggleBatch();
+  $('uBatchRunBtn').onclick = startBatch;
   $('uSaveAdapterBtn').onclick = saveAdapterDraft;
   $('kwInput').addEventListener('input', () => {
     clearTimeout(state.kwTimer);

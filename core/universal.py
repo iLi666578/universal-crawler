@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 
 from bs4 import BeautifulSoup
 
@@ -57,7 +58,9 @@ def _profile_path(profile: str | None, visible: bool) -> str:
             return profile
         return profile_dir(profile)
     suffix = "visible" if visible else "profile"
-    path = os.path.join(tempfile.gettempdir(), f"crawl-{suffix}-{os.getpid()}")
+    # 带上线程号：同一进程里并发跑几个任务时，浏览器配置目录不能共用
+    # （Chrome/Edge 的 user-data-dir 是独占锁，第二个任务会起不来）
+    path = os.path.join(tempfile.gettempdir(), f"crawl-{suffix}-{os.getpid()}-{threading.get_ident()}")
     os.makedirs(path, exist_ok=True)
     return path
 
@@ -124,12 +127,14 @@ def render_html(
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
 
     try:
-        with open(out_path, "wb") as sink:
-            proc = subprocess.Popen(command, stdout=sink, stderr=subprocess.DEVNULL, **kwargs)
-            try:
-                proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                _kill_tree(proc.pid)
+        # 和 CDP 那条路共用名额：批量抓的时候同时开一堆浏览器，内存和风控都受不了
+        with cdp.browser_slot():
+            with open(out_path, "wb") as sink:
+                proc = subprocess.Popen(command, stdout=sink, stderr=subprocess.DEVNULL, **kwargs)
+                try:
+                    proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    _kill_tree(proc.pid)
 
         with open(out_path, encoding="utf-8", errors="replace") as fh:
             html = fh.read()
@@ -556,6 +561,7 @@ def crawl(
     on_progress=None,
     visible: bool = False,
     budget_per_hour: int = 600,
+    budget: Budget | None = None,
 ) -> dict:
     """给一个网址，返回识别结果和前几页数据。
 
@@ -566,7 +572,7 @@ def crawl(
         delay=0.5, retries=3, timeout=20, budget=Budget(per_hour=budget_per_hour)
     )
     try:
-        result = _crawl(url, max_pages, render, fetcher, on_progress, visible)
+        result = _crawl(url, max_pages, render, fetcher, on_progress, visible, budget)
     except BudgetExceeded as exc:
         return {
             "ok": False,
@@ -585,6 +591,7 @@ def _crawl(
     fetcher: Fetcher | None = None,
     on_progress=None,
     visible: bool = False,
+    budget: Budget | None = None,
 ) -> dict:
     """给一个网址，返回识别结果和前几页数据。"""
 
@@ -598,7 +605,9 @@ def _crawl(
 
     # 慢站很常见：12 秒会误杀（实测有站点首页要 15 秒才回），给到 20 秒、3 次
     fetcher = fetcher or Fetcher(
-        delay=0.5, retries=3, timeout=20, budget=Budget(per_hour=600)
+        delay=0.5, retries=3, timeout=20,
+        # 批量任务会把同一个 Budget 传进来：并发跑的时候，限速要算总账
+        budget=budget or Budget(per_hour=600),
     )
 
     emit("fetching", url=url)

@@ -15,6 +15,7 @@ import re
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException
@@ -50,6 +51,7 @@ from core.session import (
 from core.storage import CsvSink
 from core.discover import draft_from_config
 from core.universal import crawl as crawl_url
+from core.fetch import Budget
 
 ensure_user_files()
 # 上次运行遗留的浏览器临时配置一个几十上百 MB，启动时先清掉
@@ -65,7 +67,7 @@ except Exception:
 
 WEB_INDEX = os.path.join(WEB_DIR, "index.html")
 
-app = FastAPI(title="crawl", version="0.3.3")
+app = FastAPI(title="crawl", version="0.4.0")
 
 # 允许直接用 file:// 打开 index.html 调试，线上可以收紧
 app.add_middleware(
@@ -97,6 +99,16 @@ class DiscoverRequest(BaseModel):
     images: bool = False
     image_limit: int | None = Field(default=None, ge=1, le=600)
     budget_per_hour: int = Field(default=600, ge=1, le=100000)
+
+
+class BatchRequest(BaseModel):
+    urls: list[str] = Field(min_length=1, max_length=50)
+    pages: int = Field(default=1, ge=1, le=20)
+    visible: bool = False
+    images: bool = False
+    image_limit: int | None = Field(default=None, ge=1, le=600)
+    concurrency: int = Field(default=3, ge=1, le=5)
+    budget_per_hour: int = Field(default=900, ge=1, le=100000)
 
 
 class LoginRequest(BaseModel):
@@ -401,7 +413,7 @@ def create_job(req: RunRequest) -> dict:
     return {"job_id": job_id}
 
 
-def _universal_worker(job_id: str, req: DiscoverRequest) -> None:
+def _universal_worker(job_id: str, req: DiscoverRequest, budget: Budget | None = None) -> None:
     """通用抓取：给个网址，自动识别列表，结果同样落成 CSV。"""
     job = JOBS[job_id]
     job["status"] = "running"
@@ -417,6 +429,7 @@ def _universal_worker(job_id: str, req: DiscoverRequest) -> None:
             visible=req.visible,
             on_progress=hook,
             budget_per_hour=req.budget_per_hour,
+            budget=budget,
         )
 
         if not result.get("ok"):
@@ -603,17 +616,14 @@ def open_images_folder(req: OpenRequest) -> dict:
     return {"ok": True, "path": folder}
 
 
-@app.post("/api/discover")
-def create_discover_job(req: DiscoverRequest) -> dict:
-    url = _normalize_url(req.url)
-    req.url = url
-
+def _new_discover_job(req: DiscoverRequest, budget: Budget | None = None) -> str:
+    """建一个通用抓取任务并开跑，返回 job_id。批量抓取也走这里。"""
     job_id = uuid.uuid4().hex[:12]
     with _LOCK:
         JOBS[job_id] = {
             "id": job_id,
             "kind": "universal",
-            "adapter": urlparse(url).netloc,
+            "adapter": urlparse(req.url).netloc,
             "status": "queued",
             "progress": {},
             "result": None,
@@ -621,8 +631,124 @@ def create_discover_job(req: DiscoverRequest) -> dict:
             "error": None,
             "started_at": time.time(),
         }
-    threading.Thread(target=_universal_worker, args=(job_id, req), daemon=True).start()
-    return {"job_id": job_id}
+    threading.Thread(target=_universal_worker, args=(job_id, req, budget), daemon=True).start()
+    return job_id
+
+
+BATCHES: dict[str, dict] = {}
+_HOST_LOCKS: dict[str, threading.Lock] = {}
+_HOST_GUARD = threading.Lock()
+
+
+def _host_lock(host: str) -> threading.Lock:
+    with _HOST_GUARD:
+        return _HOST_LOCKS.setdefault(host, threading.Lock())
+
+
+def _batch_worker(batch_id: str, req: BatchRequest) -> None:
+    """按并发数跑一批网址；同一站点串行，避免自己把自己挤掉。
+
+    浏览器名额另有闸门（`cdp.browser_slot`，默认同时 3 个），所以就算把并发
+    调到 5，真正开浏览器的任务也会排队——宁可慢一点，也别一次开五个 Edge。
+    """
+    batch = BATCHES[batch_id]
+    budget = Budget(per_hour=req.budget_per_hour)
+
+    def run_item(item: dict) -> None:
+        if item.get("invalid"):
+            item["status"] = "error"
+            item["error"] = "网址格式不对"
+            return
+        host = item["host"]
+        with _host_lock(host):
+            item["status"] = "running"
+            item["started"] = time.time()
+            job_id = _new_discover_job(
+                DiscoverRequest(
+                    url=item["url"],
+                    pages=req.pages,
+                    visible=req.visible,
+                    images=req.images,
+                    image_limit=req.image_limit,
+                    budget_per_hour=req.budget_per_hour,
+                ),
+                budget=budget,
+            )
+            item["job_id"] = job_id
+            while True:
+                job = JOBS.get(job_id) or {}
+                if job.get("status") in ("done", "error"):
+                    break
+                time.sleep(0.4)
+            item["status"] = job.get("status") or "error"
+            item["rows"] = len(job.get("rows") or [])
+            item["out"] = (job.get("result") or {}).get("out")
+            item["error"] = job.get("error")
+            item["blocked"] = (job.get("blocked") or {}).get("kind")
+            item["elapsed"] = round(time.time() - item["started"], 1)
+
+    with ThreadPoolExecutor(max_workers=req.concurrency) as pool:
+        list(pool.map(run_item, batch["items"]))
+    batch["status"] = "done"
+    batch["finished_at"] = time.time()
+
+
+@app.post("/api/batch")
+def create_batch(req: BatchRequest) -> dict:
+    items: list[dict] = []
+    seen: set[str] = set()
+    for raw in req.urls:
+        text = (raw or "").strip()
+        if not text:
+            continue
+        try:
+            url = _normalize_url(text)
+        except HTTPException:
+            items.append({"url": text, "host": text[:40], "invalid": True,
+                          "status": "error", "error": "网址格式不对"})
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+        items.append({
+            "url": url, "host": urlparse(url).netloc or url[:40],
+            "status": "queued", "job_id": None, "rows": 0,
+            "out": None, "error": None, "blocked": None, "elapsed": None,
+        })
+    if not items:
+        raise HTTPException(status_code=400, detail="没有有效的网址")
+
+    batch_id = uuid.uuid4().hex[:12]
+    BATCHES[batch_id] = {
+        "id": batch_id,
+        "status": "running",
+        "concurrency": req.concurrency,
+        "started_at": time.time(),
+        "items": items,
+    }
+    # 只留最近 20 批，别让进程里的字典越攒越大
+    if len(BATCHES) >= 20:
+        oldest = min(BATCHES, key=lambda key: BATCHES[key].get("started_at", 0))
+        BATCHES.pop(oldest, None)
+
+    threading.Thread(target=_batch_worker, args=(batch_id, req), daemon=True).start()
+    return {"batch_id": batch_id, "total": len(items)}
+
+
+@app.get("/api/batch/{batch_id}")
+def get_batch(batch_id: str) -> dict:
+    batch = BATCHES.get(batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="没有这个批量任务")
+    items = batch["items"]
+    done = sum(1 for item in items if item["status"] in ("done", "error"))
+    return {**batch, "done": done, "total": len(items)}
+
+
+@app.post("/api/discover")
+def create_discover_job(req: DiscoverRequest) -> dict:
+    req.url = _normalize_url(req.url)
+    return {"job_id": _new_discover_job(req)}
 
 
 @app.get("/api/jobs/{job_id}")

@@ -272,7 +272,8 @@ def cleanup_temp_profiles(keep_current: bool = True) -> dict:
     removed = 0
     freed = 0
     for name in os.listdir(root):
-        if not name.startswith(TEMP_PREFIXES) or name in mine:
+        # 目录名现在带线程号（crawl-profile-<pid>-<tid>），按前缀判断是本进程的
+        if not name.startswith(TEMP_PREFIXES) or any(name.startswith(m) for m in mine):
             continue
         path = os.path.join(root, name)
         if not os.path.isdir(path):
