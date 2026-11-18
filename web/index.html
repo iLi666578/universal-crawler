@@ -372,12 +372,17 @@
   /* ---------- 批量抓取 ---------- */
   .batch-row{align-items:flex-start}
   .batch-row textarea{
-    width:100%;min-height:96px;padding:9px 11px;border:1px solid var(--border);
+    width:100%;min-height:120px;padding:9px 11px;border:1px solid var(--border);
     border-radius:8px;background:var(--surface);color:var(--text);resize:vertical;
-    font-family:var(--mono);font-size:12.5px;line-height:1.7;
+    font-family:var(--mono);font-size:12.5px;line-height:1.9;
+    /* 一个网址必须占一行：折行会让人以为一行里是两个地址 */
+    white-space:pre;overflow-wrap:normal;overflow-x:auto;
   }
+  .batch-hint{margin-top:6px;font-size:12px;color:var(--muted);line-height:1.5}
+  .batch-hint.warn{color:var(--danger)}
   .batch-row textarea:focus{outline:none;border-color:var(--accent)}
   .batch-row .field{flex:0 0 auto}
+  .batch-row .field.grow{flex:1 1 auto;min-width:0}
   .batch-row .field select{min-width:72px}
   .batch-row .btn.primary{align-self:flex-start;margin-top:22px}
   .batch-box{border:1px solid var(--border);border-radius:10px;background:var(--surface);overflow:hidden}
@@ -505,9 +510,10 @@
 
         <section class="controls batch-row hidden" id="uBatchRow">
           <label class="field grow">
-            <span>多个网址（每行一个，最多 50 个）</span>
-            <textarea id="urlBatchInput" spellcheck="false"
+            <span>多个网址（一行一个；用空格或逗号分隔也可以，最多 50 个）</span>
+            <textarea id="urlBatchInput" wrap="off" spellcheck="false"
               placeholder="https://www.thepaper.cn/&#10;https://www.ithome.com/&#10;https://www.bilibili.com/v/popular/all"></textarea>
+            <div class="batch-hint" id="uBatchPreview">粘贴网址后，这里会显示识别到的地址</div>
           </label>
           <label class="field">
             <span>并发</span>
@@ -1614,26 +1620,72 @@
     show($('uSingleRow'), !batchOpen);
     show($('uBatchRow'), batchOpen);
     if (!batchOpen) show($('uBatchBox'), false);
+    if (batchOpen) updateBatchPreview();
+  }
+
+  /* 一行一个，也允许空格/逗号/分号分隔——先把用户想抓的地址解析出来，
+     再回显"识别到几个"，这样就不用猜"是不是要一行一个" */
+  function parseBatchInput() {
+    const text = $('urlBatchInput').value || '';
+    const parts = text.split(/[\s,;，；、]+/).map((x) => x.trim()).filter(Boolean);
+    const valid = [];
+    const invalid = [];
+    const dup = [];
+    const seen = new Set();
+    parts.forEach((piece) => {
+      const full = /^https?:\/\//i.test(piece) ? piece : 'https://' + piece;
+      let host = '';
+      try { host = new URL(full).hostname; } catch (err) { host = ''; }
+      const looksOk = host && (host.includes('.') || host === 'localhost') && !/\s/.test(host);
+      if (!looksOk) { invalid.push(piece); return; }
+      if (seen.has(full)) { dup.push(piece); return; }
+      seen.add(full);
+      valid.push(full);
+    });
+    return { valid, invalid, dup };
+  }
+
+  function updateBatchPreview() {
+    const el = $('uBatchPreview');
+    if (!el) return;
+    const { valid, invalid, dup } = parseBatchInput();
+    if (!valid.length && !invalid.length) {
+      el.textContent = '粘贴网址后，这里会显示识别到的地址';
+      el.className = 'batch-hint';
+      $('uBatchRunBtn').disabled = false;
+      return;
+    }
+    const hosts = valid.map((u) => {
+      try { return new URL(u).hostname.replace(/^www\./, ''); } catch (err) { return u; }
+    });
+    let text = '将抓取 ' + valid.length + ' 个站点：' + hosts.slice(0, 6).join('、')
+      + (hosts.length > 6 ? ' 等' : '');
+    if (dup.length) text += '｜重复 ' + dup.length + ' 个已忽略';
+    if (invalid.length) text += '｜认不出：' + invalid.slice(0, 2).join('、');
+    if (valid.length > 50) text += '｜超过 50 个，请分批';
+    el.textContent = text;
+    el.className = 'batch-hint' + (invalid.length || valid.length > 50 ? ' warn' : '');
+    $('uBatchRunBtn').disabled = valid.length === 0 || valid.length > 50;
   }
 
   async function startBatch() {
-    const raw = $('urlBatchInput').value
-      .split('\n').map((line) => line.trim()).filter(Boolean);
-    if (!raw.length) { $('urlBatchInput').focus(); return; }
+    const { valid } = parseBatchInput();
+    if (!valid.length) { $('urlBatchInput').focus(); return; }
+    if (valid.length > 50) { toast('一次最多 50 个，请分批'); return; }
     if ($('uBatchRunBtn').disabled) return;
 
     $('uBatchRunBtn').disabled = true;
     $('uBatchRunBtn').textContent = '抓取中…';
     show($('uBatchBox'), true);
     $('uBatchList').innerHTML = '';
-    $('uBatchSummary').textContent = '正在提交 ' + raw.length + ' 个网址…';
+    $('uBatchSummary').textContent = '正在提交 ' + valid.length + ' 个网址…';
 
     try {
       const res = await fetch(API + '/api/batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          urls: raw,
+          urls: valid,
           pages: parseInt($('uPagesInput').value, 10) || 1,
           visible: $('visibleInput').checked,
           images: $('uImagesInput').checked,
@@ -3130,6 +3182,7 @@
   $('uRunBtn').onclick = startUniversal;
   $('uBatchToggle').onclick = () => toggleBatch();
   $('uBatchRunBtn').onclick = startBatch;
+  $('urlBatchInput').addEventListener('input', updateBatchPreview);
   $('uSaveAdapterBtn').onclick = saveAdapterDraft;
   $('kwInput').addEventListener('input', () => {
     clearTimeout(state.kwTimer);
