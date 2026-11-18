@@ -384,7 +384,8 @@
   .batch-row .field{flex:0 0 auto}
   .batch-row .field.grow{flex:1 1 auto;min-width:0}
   .batch-row .field select{min-width:72px}
-  .batch-row .btn.primary{align-self:flex-start;margin-top:22px}
+  /* 两个按钮都跟输入框顶部对齐（输入框上面还有一行标题） */
+  .batch-row .btn{align-self:flex-start;margin-top:22px}
   .batch-box{border:1px solid var(--border);border-radius:10px;background:var(--surface);overflow:hidden}
   .batch-head{display:flex;gap:10px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--border);
     font-size:12.5px;color:var(--muted);background:var(--sidebar)}
@@ -525,6 +526,7 @@
               <option value="5">5</option>
             </select>
           </label>
+          <button class="btn ghost" id="uBatchBack" title="回到单站抓取">返回单个</button>
           <button class="btn primary" id="uBatchRunBtn">开始批量</button>
         </section>
 
@@ -1616,11 +1618,14 @@
 
   function toggleBatch(on) {
     batchOpen = on === undefined ? !batchOpen : on;
-    $('uBatchToggle').textContent = batchOpen ? '单个' : '批量';
     show($('uSingleRow'), !batchOpen);
     show($('uBatchRow'), batchOpen);
-    if (!batchOpen) show($('uBatchBox'), false);
-    if (batchOpen) updateBatchPreview();
+    // 回到单站时把批量结果收起来；再切回来时，如果上一次的结果还在就还原
+    show($('uBatchBox'), batchOpen && $('uBatchList').children.length > 0);
+    if (batchOpen) {
+      updateBatchPreview();
+      $('urlBatchInput').focus();
+    }
   }
 
   /* 一行一个，也允许空格/逗号/分号分隔——先把用户想抓的地址解析出来，
@@ -3180,7 +3185,8 @@
 
   $('quickCard').onclick = openUniversal;
   $('uRunBtn').onclick = startUniversal;
-  $('uBatchToggle').onclick = () => toggleBatch();
+  $('uBatchToggle').onclick = () => toggleBatch(true);
+  $('uBatchBack').onclick = () => toggleBatch(false);
   $('uBatchRunBtn').onclick = startBatch;
   $('urlBatchInput').addEventListener('input', updateBatchPreview);
   $('uSaveAdapterBtn').onclick = saveAdapterDraft;
