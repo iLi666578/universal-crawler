@@ -1939,7 +1939,7 @@
 
   /* 左边距按最长的刻度文字反推，不写死 58：
      写死的话位数一多就被画布裁掉，用户看到的是残缺数字。 */
-  function plotFrame(scale, H) {
+  function plotFrame(scale, H, extraLeft) {
     const ticks = ticksOf(scale);
     const widest = Math.max.apply(null, ticks.map((t) => t.text.length));
     const pad = {
@@ -1947,7 +1947,7 @@
       r: 24,
       // 底部从 84 加到 104：横轴说明文字要有地方放，旋转标签也不至于贴边
       b: 104,
-      l: Math.min(150, Math.max(58, Math.round(16 + widest * 7.8))),
+      l: Math.min(190, Math.max(58, Math.round(16 + widest * 7.8)) + (extraLeft || 0)),
     };
     return { ticks: ticks, pad: pad, ih: H - pad.t - pad.b };
   }
@@ -2315,7 +2315,12 @@
       labels = labels.map((t) => t.slice(pre.length));
     }
 
-    const every = Math.max(1, Math.ceil(data.length / 12));
+    /* 抽稀不能只看条数：商品名动辄 20 字，12 个标签照样叠在一起。
+       按"标签实际占多宽"算，-40 度旋转下每字约 5px 水平投影。 */
+    const stepPx = xs.length > 1 ? Math.abs(xs[1] - xs[0]) : 60;
+    const widest = Math.max(...labels.map((t) => Math.min(t.length, 14)), 4);
+    const needByWidth = Math.ceil((widest * 5.2) / Math.max(stepPx, 18));
+    const every = Math.max(1, Math.ceil(data.length / 12), needByWidth);
     let out = '';
     data.forEach((d, i) => {
       if (i % every !== 0 && i !== data.length - 1) return;
@@ -2324,7 +2329,7 @@
       const tip = '<title>' + esc(full) + '</title>';
       const label = trunc(plainText(labels[i] || full), rotate ? 14 : 10);
       if (rotate) {
-        out += '<text x="' + cx + '" y="' + (pad.t + ih + 14) + '" font-size="11" fill="#6E6C64" text-anchor="end" transform="rotate(-34 ' + cx + ' ' + (pad.t + ih + 14) + ')">'
+        out += '<text x="' + cx + '" y="' + (pad.t + ih + 14) + '" font-size="11" fill="#6E6C64" text-anchor="end" transform="rotate(-40 ' + cx + ' ' + (pad.t + ih + 14) + ')">'
           + tip + esc(label) + '</text>';
       } else if (label.length > 6 && data.length <= 6) {
         /* 只有分类很少、柱子很宽时才排两行，不然会互相压 */
@@ -2348,7 +2353,9 @@
     const vals = data.map((d) => d.value);
     const integer = vals.every((v) => Number.isInteger(v));
     const scale = scaleFor(Math.min(...vals, 0), Math.max(...vals, 1), integer);
-    const frame = plotFrame(scale, H);
+    const rotate = data.length > 7;
+    /* 旋转标签是"结尾对齐刻度、向左下伸"，第一条会被画布左边界裁掉，多留一点 */
+    const frame = plotFrame(scale, H, rotate ? 44 : 0);
     const pad = frame.pad, ih = frame.ih;
     const iw = W - pad.l - pad.r;
     const span = scale.top - scale.bottom || 1;
@@ -2356,7 +2363,6 @@
     const zeroY = py(0);
     const step = iw / data.length;
     const bw = Math.min(step * 0.6, 56);
-    const rotate = data.length > 7;
 
     let out = '<svg class="chart-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img">';
     out += axisTitles(pad, ih, W, H, axis);

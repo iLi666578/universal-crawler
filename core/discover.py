@@ -862,19 +862,18 @@ def _numeric_next(soup, base_url: str) -> str | None:
             else:
                 flat.append(kid)
 
-        numbers = []
-        for item in flat:
-            label = item.get_text(strip=True)
-            if not re.fullmatch(r"\d{1,3}", label):
-                numbers = []
-                break
-            numbers.append((int(label), item))
-        if len(numbers) < 3:
+        # 分页条常常以 « ‹ 上一页 这类非数字项开头（Bootstrap 的写法），
+        # 以前遇到它们就整条放弃；现在跳过非数字项，只看数字部分。
+        numbers = [(int(item.get_text(strip=True)), item)
+                   for item in flat if re.fullmatch(r"\d{1,3}", item.get_text(strip=True))]
+        if len(numbers) < 2:
             continue
 
         marker = " ".join([container.get("id") or ""] + (container.get("class") or [])).lower()
         consecutive = all(numbers[i + 1][0] == numbers[i][0] + 1 for i in range(len(numbers) - 1))
-        if "page" not in marker and "pager" not in marker and not consecutive:
+        # 链接里带 page= 是最硬的证据（这站的 pager 就是这样）
+        paged = any("page=" in (item.get("href") or "").lower() for _, item in numbers)
+        if not paged and "page" not in marker and "pager" not in marker and not consecutive:
             continue
 
         current = None
