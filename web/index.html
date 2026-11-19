@@ -557,8 +557,10 @@
         <section class="chart-box hidden" id="uChartBox">
           <div class="chart-head">
             <h2>可视化</h2>
-            <label class="chart-select">维度<select id="uDim"></select></label>
-            <label class="chart-select">指标<select id="uMetric"></select></label>
+            <label class="chart-select"><span id="uDimLabel">分类</span>
+              <select id="uDim" title="按这一列把数据分组，每组一根柱子 / 一个扇区"></select></label>
+            <label class="chart-select"><span id="uMetricLabel">数值</span>
+              <select id="uMetric" title="每根柱子 / 每个扇区表示的数字"></select></label>
             <div class="chart-actions">
               <button class="btn ghost small" data-export="png">导出 PNG</button>
               <button class="btn ghost small" data-export="svg">SVG</button>
@@ -634,8 +636,10 @@
         <section class="chart-box hidden" id="chartBox">
           <div class="chart-head">
             <h2>可视化</h2>
-            <label class="chart-select">维度<select id="dimSelect"></select></label>
-            <label class="chart-select">指标<select id="metricSelect"></select></label>
+            <label class="chart-select"><span id="aDimLabel">分类</span>
+              <select id="dimSelect" title="按这一列把数据分组，每组一根柱子 / 一个扇区"></select></label>
+            <label class="chart-select"><span id="aMetricLabel">数值</span>
+              <select id="metricSelect" title="每根柱子 / 每个扇区表示的数字"></select></label>
             <div class="chart-actions">
               <button class="btn ghost small" data-export="png">导出 PNG</button>
               <button class="btn ghost small" data-export="svg">SVG</button>
@@ -2393,8 +2397,23 @@
   }
 
   /* 工具栏按钮和图表里的「改用…」提示共用这一条切换路径 */
+  /* 饼图没有坐标轴，所以措辞得跟着图型走：
+     柱子/折线 -> 横轴、纵轴；饼图 -> 扇区、占比。统一一个"维度/指标"反而更难懂。 */
+  function paintAxisLabels(type) {
+    const pie = type === 'pie';
+    const dimText = pie ? '分类（扇区）' : (type ? '分类（横轴）' : '分类');
+    const valText = pie ? '数值（占比）' : (type ? '数值（纵轴）' : '数值');
+    ['uDimLabel', 'aDimLabel'].forEach((id) => {
+      const el = $(id); if (el) el.textContent = dimText;
+    });
+    ['uMetricLabel', 'aMetricLabel'].forEach((id) => {
+      const el = $(id); if (el) el.textContent = valText;
+    });
+  }
+
   function setChartType(type) {
     state.chartType = type;
+    paintAxisLabels(type);
     paintToolbar();
     if (!type) { hideCharts(); return; }
     renderChart();
@@ -2551,7 +2570,7 @@
     const list = result.items;
 
     if (!list.length) {
-      canvas.innerHTML = '<div class="chart-empty">这一列没有可统计的数据，换个维度试试</div>';
+      canvas.innerHTML = '<div class="chart-empty">这一列没有可统计的数据，换个分类试试</div>';
       setExport(false);
       show(box, true);
       return;
@@ -2595,10 +2614,14 @@
       }
     }
 
+    /* 措辞跟着图型走：饼图说"扇区/占比"，柱状和折线说"横轴/纵轴" */
+    const axisWord = state.chartType === 'pie' ? '扇区' : '横轴';
+    const valueWord = state.chartType === 'pie' ? '占比' : '纵轴';
     const summary = '<div class="chart-summary">'
-      + '<span data-sum="维度"><b>维度</b> ' + esc(dim) + ' · ' + kindText
+      + '<span data-sum="分类"><b>分类</b>（' + axisWord + '） ' + esc(dim)
+      + (kind === 'category' ? '' : ' · ' + kindText)
       + (aggregated.length > 1 ? '（' + aggregated.length + ' 类）' : '') + '</span>'
-      + '<span data-sum="指标"><b>指标</b> ' + esc(metricText) + '</span>'
+      + '<span data-sum="数值"><b>数值</b>（' + valueWord + '） ' + esc(metricText) + '</span>'
       + '<span data-sum="' + valueLabel + '"><b>' + valueLabel + '</b> ' + fmt(stats.value) + '</span>'
       + '<span data-sum="样本"><b>样本</b> ' + stats.n + ' 条</span>'
       + (missing > 0 ? '<span data-sum="缺数值"><b>缺数值</b> ' + missing + ' 条</span>' : '')
@@ -2607,7 +2630,7 @@
 
     const hints = [];
     if (kind === 'category' && state.chartType === 'line') {
-      hints.push('<span>「' + esc(dim) + '」是<b>分类维度</b>，折线把不同类按数值高低连起来，容易被误读成趋势；看排行，用柱状图更准确。</span>'
+      hints.push('<span>「' + esc(dim) + '」是<b>分类项</b>，折线把不同类按数值高低连起来，容易被误读成趋势；看排行，用柱状图更准确。</span>'
         + '<button class="btn ghost small" data-switch="bar">改用柱状图</button>');
     } else if (kind === 'time' && state.chartType === 'bar') {
       hints.push('<span>「' + esc(dim) + '」是时间序列，<b>折线更能看出走势</b>；柱状图更适合看单日数量。</span>'
@@ -2616,7 +2639,7 @@
       hints.push('<span>时间维度做占比意义有限（每个日期各占一块），<b>看走势用折线</b>更直接。</span>'
         + '<button class="btn ghost small" data-switch="line">改用折线图</button>');
     } else if (kind === 'single') {
-      hints.push('<span>这一列只有 1 个分类，图上只有单个点/柱；换个维度，或直接看上面的合计。</span>');
+      hints.push('<span>这一列只有 1 个分类，图上只有单个点/柱；换个分类，或直接看上面的合计。</span>');
     }
     /* 每个分类平均只有 1 条时，「总和」只是把原值抄一遍再相加，没有汇总多条的意义 */
     if (metric.type === 'sum' && kind !== 'time' && stats.n <= aggregated.length) {
