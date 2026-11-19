@@ -182,6 +182,13 @@
   .chart-svg{width:100%;height:auto;display:block}
   .chart-svg text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
   .chart-empty{padding:44px 0;text-align:center;color:var(--faint);font-size:13px}
+  /* 点图筛选后，表格上方这条说明"现在只看哪一类" */
+  .filter-chip{display:flex;align-items:center;gap:6px;margin:2px 0 9px;padding:6px 10px;
+    border-radius:8px;background:var(--accent-weak);color:var(--accent);font-size:12.5px}
+  .filter-chip b{font-weight:500}
+  .filter-chip .btn.link{margin-left:auto;font-size:12px;color:var(--accent)}
+  .chart-svg [data-cat]{cursor:pointer}
+  .chart-svg [data-cat]:hover{opacity:.82}
   .dot{width:7px;height:7px;border-radius:50%;background:var(--faint);flex:0 0 auto}
   .dot.ok{background:#1D9E75}
   .dot.bad{background:var(--danger)}
@@ -579,6 +586,7 @@
             <a class="btn ghost" id="uDownloadBtn" download>下载 CSV</a>
           </div>
           <div class="img-note hidden" id="uImgNote"></div>
+          <div class="filter-chip hidden" id="uFilterChip"></div>
           <div class="table-wrap">
             <table>
               <thead><tr id="uTheadRow"></tr></thead>
@@ -657,6 +665,7 @@
             <a class="btn ghost" id="downloadBtn" download>下载 CSV</a>
           </div>
           <div class="img-note hidden" id="imgNote"></div>
+          <div class="filter-chip hidden" id="aFilterChip"></div>
           <div class="table-wrap">
             <table>
               <thead><tr id="theadRow"></tr></thead>
@@ -674,7 +683,7 @@
   const API = location.protocol === 'file:' ? 'http://127.0.0.1:8000' : '';
 
   const $ = (id) => document.getElementById(id);
-  const state = { adapters: [], current: null, mode: null, jobId: null, timer: null, viz: { universal: null, adapter: null }, chartType: null, logPage: 0, uLogPage: 0, uJobId: null, uResult: null, aJobId: null, aResult: null, kwTimer: null };
+  const state = { adapters: [], current: null, mode: null, jobId: null, timer: null, viz: { universal: null, adapter: null }, chartType: null, vizFilter: null, logPage: 0, uLogPage: 0, uJobId: null, uResult: null, aJobId: null, aResult: null, kwTimer: null };
   const HIT_COLS = ['命中片段', '命中位置', '命中次数', '原文'];
 
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => (
@@ -755,7 +764,8 @@
           highlightInto(td, String(v), words);
         } else {
           td.className = 'cell';
-          const text = String(v);
+          // 抓下来的值可能带 &hairsp; 这类实体，显示前统一解码
+          const text = plainText(v);
           if (/^https?:\/\//.test(text)) {
             const a = document.createElement('a');
             a.href = text;
@@ -1137,6 +1147,8 @@
     show($('uImgNote'), false);
     hideCharts();
     state.viz.universal = null;
+    state.vizFilter = null;
+    renderFilterChip('universal', 0, 0);
     paintToolbar();
     show($('uProgressBox'), true);
     $('uLog').innerHTML = '';
@@ -1282,8 +1294,10 @@
       emptyHint = '抓到 ' + parsed + ' 条，没有一条命中「' + kw + '」'
         + (only ? '；「只看命中」开着，关掉可以看到全部数据' : '，换个词或放宽匹配条件试试');
     }
-    renderTable($('theadRow'), $('tbody'), columns, rows, emptyHint, { words: words });
+    const shown = filterRowsFor('adapter', rows);
+    renderTable($('theadRow'), $('tbody'), columns, shown, emptyHint, { words: words });
     setVizData('adapter', columns, rows);
+    renderFilterChip('adapter', shown.length, rows.length);
 
     let meta;
     if (dupOnly) {
@@ -1352,8 +1366,10 @@
       emptyHint = '抓到 ' + parsed + ' 条，没有一条命中「' + kw + '」'
         + (only ? '；「只看命中」开着，关掉可以看到全部数据' : '，换个词或放宽匹配条件试试');
     }
-    renderTable($('uTheadRow'), $('uTbody'), cols, list, emptyHint, { words: words });
+    const shown = filterRowsFor('universal', list);
+    renderTable($('uTheadRow'), $('uTbody'), cols, shown, emptyHint, { words: words });
     setVizData('universal', cols, list);
+    renderFilterChip('universal', shown.length, list.length);
 
     const method = result.visible
       ? '真实窗口'
@@ -1451,6 +1467,8 @@
     show($('noticeBox'), false);
     hideCharts();
     state.viz.adapter = null;
+    state.vizFilter = null;
+    renderFilterChip('adapter', 0, 0);
     paintToolbar();
     show($('progressBox'), true);
     $('log').innerHTML = '';
@@ -1855,6 +1873,19 @@
     adapter: { box: 'chartBox', dim: 'dimSelect', metric: 'metricSelect', canvas: 'chartCanvas' },
   };
 
+  /* 抓下来的文本可能带着 &hairsp; &nbsp; 这类实体（IT之家的日期就是），
+     直接画到图上会变成一串乱码似的字符。显示前统一解一遍。 */
+  function plainText(value) {
+    const text = String(value == null ? '' : value)
+      .replace(/&hairsp;|&nbsp;|&#8203;|&#160;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'");
+    return text.replace(/[\u200a\u200b\u00a0]/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+
   const trunc = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s);
 
   function fmt(n) {
@@ -2006,11 +2037,15 @@
   /* 时间列按天归并，否则折线图会有几百个点 */
   function bucketKey(value) {
     const text = String(value);
-    let m = text.match(/(20\d{2})[-/年.](\d{1,2})[-/月.](\d{1,2})/);
+    /* 只有"本身就是个日期/时间"的值才归并成日期。
+       摘要里写着「11-18 消息，…」时，旧规则会把整段摘要当成日期，
+       几万条不同摘要被合并成同一根柱子——这是实打实的数据错误。 */
+    const lean = text.trim().length <= 20;
+    let m = lean ? text.match(/(20\d{2})[-/年.](\d{1,2})[-/月.](\d{1,2})/) : null;
     if (m) {
       return m[1] + '-' + String(m[2]).padStart(2, '0') + '-' + String(m[3]).padStart(2, '0');
     }
-    m = text.match(/^(\d{1,2})[-/](\d{1,2})[\sT]/);
+    m = lean ? text.match(/^(\d{1,2})[-/](\d{1,2})[\sT]/) : null;
     if (m) {
       return new Date().getFullYear() + '-' + String(m[1]).padStart(2, '0') + '-' + String(m[2]).padStart(2, '0');
     }
@@ -2256,19 +2291,53 @@
     return { bottom: bottom, top: top, step: step };
   }
 
+  function sharedPrefix(list) {
+    if (list.length < 2) return '';
+    let pre = list[0];
+    for (const text of list.slice(1)) {
+      let i = 0;
+      while (i < pre.length && i < text.length && pre[i] === text[i]) i += 1;
+      pre = pre.slice(0, i);
+      if (!pre) break;
+    }
+    return pre;
+  }
+
+  /* 轴标签三个毛病一起修：被截成 "116shangp…"、截完还看不出区别、看不到全文。
+     1) 显示名之间再剥一次公共前缀（这批复述整段相同）；剥完每项至少留 2 字
+     2) 分类少的时候允许两行
+     3) 每个标签里嵌 <title>，悬停看完整值 */
   function axisLabels(data, pad, ih, xs, rotate) {
     const affix = commonAffix(data.map((d) => String(d.key)));
-    let out = '';
-    // 点太多时抽稀，否则标签会糊成一片
+    let labels = data.map((d) => shortKey(d.key, affix));
+    const pre = sharedPrefix(labels);
+    if (pre.length >= 2 && labels.every((t) => t.length - pre.length >= 2)) {
+      labels = labels.map((t) => t.slice(pre.length));
+    }
+
     const every = Math.max(1, Math.ceil(data.length / 12));
+    let out = '';
     data.forEach((d, i) => {
       if (i % every !== 0 && i !== data.length - 1) return;
       const cx = xs[i];
-      const label = trunc(shortKey(d.key, affix), rotate ? 12 : 8);
+      const full = plainText(d.key);
+      const tip = '<title>' + esc(full) + '</title>';
+      const label = trunc(plainText(labels[i] || full), rotate ? 14 : 10);
       if (rotate) {
-        out += '<text x="' + cx + '" y="' + (pad.t + ih + 14) + '" font-size="11" fill="#6E6C64" text-anchor="end" transform="rotate(-34 ' + cx + ' ' + (pad.t + ih + 14) + ')">' + esc(label) + '</text>';
+        out += '<text x="' + cx + '" y="' + (pad.t + ih + 14) + '" font-size="11" fill="#6E6C64" text-anchor="end" transform="rotate(-34 ' + cx + ' ' + (pad.t + ih + 14) + ')">'
+          + tip + esc(label) + '</text>';
+      } else if (label.length > 6 && data.length <= 6) {
+        /* 只有分类很少、柱子很宽时才排两行，不然会互相压 */
+        const cut = Math.ceil(label.length / 2);
+        const y0 = pad.t + ih + 13;
+        out += '<text x="' + cx + '" y="' + y0 + '" font-size="11" fill="#6E6C64" text-anchor="middle">'
+          + tip
+          + '<tspan x="' + cx + '" dy="0">' + esc(label.slice(0, cut)) + '</tspan>'
+          + '<tspan x="' + cx + '" dy="12">' + esc(label.slice(cut)) + '</tspan>'
+          + '</text>';
       } else {
-        out += '<text x="' + cx + '" y="' + (pad.t + ih + 18) + '" font-size="11" fill="#6E6C64" text-anchor="middle">' + esc(label) + '</text>';
+        out += '<text x="' + cx + '" y="' + (pad.t + ih + 18) + '" font-size="11" fill="#6E6C64" text-anchor="middle">'
+          + tip + esc(label) + '</text>';
       }
     });
     return out;
@@ -2303,9 +2372,11 @@
       const top = Math.min(zeroY, edge);
       const h = Math.max(2, Math.abs(edge - zeroY));
       const x = pad.l + step * i + (step - bw) / 2;
-      out += '<rect x="' + x + '" y="' + top + '" width="' + bw + '" height="' + h + '" rx="4" fill="' + PALETTE[i % PALETTE.length] + '">';
-      out += '<title>' + esc(d.key) + '：' + fmt(d.value) + '</title></rect>';
-      if (data.length <= 12) {
+      out += '<rect x="' + x + '" y="' + top + '" width="' + bw + '" height="' + h + '" rx="4" fill="' + PALETTE[i % PALETTE.length] + '"'
+        + ' data-cat="' + esc(d.key) + '" data-cat-label="' + esc(trunc(plainText(d.key), 24)) + '">';
+      out += '<title>' + esc(d.key) + '：' + fmt(d.value) + '（点一下可只看这一类）</title></rect>';
+      /* 柱子够宽就标数值：以前阈值是 12 类，13 类就整排不标了，等于白画 */
+      if (data.length <= 16 && bw >= 26) {
         const ly = d.value < 0 ? top + h + 13 : top - 7;
         out += '<text x="' + (x + bw / 2) + '" y="' + ly + '" text-anchor="middle" font-size="11" fill="#6E6C64">' + fmt(d.value) + '</text>';
       }
@@ -2347,8 +2418,9 @@
 
     data.forEach((d, i) => {
       const r = data.length > 40 ? 2 : 3.5;
-      out += '<circle cx="' + px(i) + '" cy="' + py(d.value) + '" r="' + r + '" fill="#fff" stroke="#0F6E56" stroke-width="2">';
-      out += '<title>' + esc(d.key) + '：' + fmt(d.value) + '</title></circle>';
+      out += '<circle cx="' + px(i) + '" cy="' + py(d.value) + '" r="' + r + '" fill="#fff" stroke="#0F6E56" stroke-width="2"'
+        + ' data-cat="' + esc(d.key) + '" data-cat-label="' + esc(trunc(plainText(d.key), 24)) + '">';
+      out += '<title>' + esc(d.key) + '：' + fmt(d.value) + '（点一下可只看这一类）</title></circle>';
     });
 
     out += axisLabels(data, pad, ih, data.map((_, i) => px(i)), rotate);
@@ -2365,7 +2437,8 @@
     data.forEach((d, i) => {
       const frac = d.value / total;
       const next = angle + frac * Math.PI * 2;
-      out += '<path d="' + arcPath(cx, cy, r0, r1, angle, next) + '" fill="' + PALETTE[i % PALETTE.length] + '" stroke="#fff" stroke-width="1.5">';
+      out += '<path d="' + arcPath(cx, cy, r0, r1, angle, next) + '" fill="' + PALETTE[i % PALETTE.length] + '" stroke="#fff" stroke-width="1.5"'
+        + ' data-cat="' + esc(d.key) + '" data-cat-label="' + esc(trunc(plainText(d.key), 24)) + '">';
       out += '<title>' + esc(d.key) + '：' + fmt(d.value) + '（' + (frac * 100).toFixed(1) + '%）</title></path>';
       angle = next;
     });
@@ -2376,8 +2449,9 @@
     let ly = 46;
     data.forEach((d, i) => {
       const pct = ((d.value / total) * 100).toFixed(1);
-      out += '<rect x="430" y="' + (ly - 9) + '" width="10" height="10" rx="2.5" fill="' + PALETTE[i % PALETTE.length] + '"/>';
-      out += '<text x="448" y="' + ly + '" font-size="12" fill="#1E1E1B">' + esc(trunc(d.key, 18)) + '</text>';
+      out += '<rect x="430" y="' + (ly - 9) + '" width="10" height="10" rx="2.5" fill="' + PALETTE[i % PALETTE.length] + '"'
+        + ' data-cat="' + esc(d.key) + '" data-cat-label="' + esc(trunc(String(d.key), 24)) + '"/>';
+      out += '<text x="448" y="' + ly + '" font-size="12" fill="#1E1E1B">' + esc(trunc(plainText(d.key), 18)) + '</text>';
       out += '<text x="' + (W - 24) + '" y="' + ly + '" text-anchor="end" font-size="12" fill="#6E6C64">' + fmt(d.value) + ' · ' + pct + '%</text>';
       ly += 26;
     });
@@ -2474,14 +2548,83 @@
     if (priceCol && nameCol && dims.includes(nameCol)) preferred = nameCol;
     if (!preferred) preferred = dims.find((c) => /时间|日期|date|time/i.test(c));
     if (!preferred) {
-      const few = dims
+      /* 顺手排掉"几乎全是空"的列：IT之家的摘要列 90% 是空的，
+         拿它当默认分类会得到一根巨大无比的空柱 */
+      const filled = dims.filter((c) => {
+        let have = 0;
+        data.rows.slice(0, 200).forEach((row) => {
+          const v = row[c];
+          if (v !== null && v !== undefined && String(v).trim() && String(v).trim() !== 'None') have += 1;
+        });
+        return have >= Math.min(3, data.rows.length * 0.2);
+      });
+      const few = (filled.length ? filled : dims)
         .map((c) => ({ col: c, n: cardinality(data.rows, c) }))
         .filter((x) => x.n >= 2 && x.n <= 12)
         .sort((a, b) => a.n - b.n);
-      preferred = few.length ? few[0].col : dims[0];
+      preferred = few.length ? few[0].col : (filled[0] || dims[0]);
     }
     if (preferred) dimSel.value = preferred;
     if (preferred && preferred === nameCol && priceCol) metSel.value = 'avg:' + priceCol;
+  }
+
+  /* 点柱子 / 扇区 → 表格只显示这一类；再点一次取消。
+     只筛表格，不动图表数据——否则图会塌成一根柱子，失去上下文。 */
+  function filterRowsFor(mode, rows) {
+    const f = state.vizFilter;
+    if (!f || f.mode !== mode) return rows;
+    return rows.filter((row) => {
+      let raw = row[f.dim];
+      if (raw === null || raw === undefined || raw === '') raw = '(空)';
+      return bucketKey(raw) === f.key;
+    });
+  }
+
+  function renderFilterChip(mode, shown, total) {
+    const el = $(mode === 'adapter' ? 'aFilterChip' : 'uFilterChip');
+    if (!el) return;
+    const f = state.vizFilter;
+    if (!f || f.mode !== mode) {
+      el.innerHTML = '';
+      show(el, false);
+      return;
+    }
+    el.innerHTML = '只看 <b>' + esc(f.dim) + '</b> = <b>' + esc(f.label || f.key) + '</b>'
+      + '（' + shown + ' / ' + total + ' 条）'
+      + '<button class="btn link" type="button">清除筛选</button>';
+    el.querySelector('button').onclick = () => {
+      state.vizFilter = null;
+      refreshTable(mode);
+    };
+    show(el, true);
+  }
+
+  function refreshTable(mode) {
+    if (mode === 'universal' && state.uJobId) {
+      renderTableFromJob(state.uJobId, [], [], state.uResult || {});
+    } else if (mode === 'adapter' && state.aJobId) {
+      renderAdapterRows(state.aJobId, state.aResult || {});
+    }
+  }
+
+  function toggleVizFilter(key, label) {
+    const mode = state.mode;
+    const dim = $(ELS[mode].dim).value;
+    const f = state.vizFilter;
+    if (f && f.mode === mode && f.dim === dim && f.key === key) {
+      state.vizFilter = null;
+    } else {
+      state.vizFilter = { mode: mode, dim: dim, key: key, label: label || key };
+    }
+    refreshTable(mode);
+  }
+
+  function bindChartClicks(canvas) {
+    canvas.querySelectorAll('[data-cat]').forEach((node) => {
+      node.addEventListener('click', () => {
+        toggleVizFilter(node.getAttribute('data-cat'), node.getAttribute('data-cat-label'));
+      });
+    });
   }
 
   function setVizData(mode, columns, rows) {
@@ -2675,6 +2818,9 @@
       + (state.chartType === 'bar' ? svgBar(list, axis)
         : state.chartType === 'line' ? svgLine(list, axis)
           : svgPie(list, label)) + notes;
+
+    /* 柱子/扇区/折线点都能点：点了就把表格筛到这一类 */
+    bindChartClicks(canvas);
 
     /* 提示条上的「改用柱状图 / 折线图」直接切类型，不用再去左边工具栏找 */
     canvas.querySelectorAll('[data-switch]').forEach((btn) => {
@@ -3249,7 +3395,15 @@
     };
   });
 
-  ['uDim', 'dimSelect'].forEach((id) => { $(id).onchange = renderChart; });
+  ['uDim', 'dimSelect'].forEach((id) => {
+    $(id).onchange = () => {
+      if (state.vizFilter) {
+        state.vizFilter = null;
+        refreshTable(state.mode);
+      }
+      renderChart();
+    };
+  });
   ['uMetric', 'metricSelect'].forEach((id) => { $(id).onchange = renderChart; });
 
   document.querySelectorAll('.chart-actions button').forEach((btn) => {
