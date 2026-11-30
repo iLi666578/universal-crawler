@@ -206,7 +206,7 @@ def main() -> int:
         width=1320,
         height=860,
         min_size=(1000, 640),
-        background_color="#F6F6F3",
+        background_color="#F4F7F6",
     )
     webview.start(_apply_icon, window)
     _log("窗口已关闭，退出")
