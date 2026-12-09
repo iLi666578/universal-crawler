@@ -1,0 +1,8 @@
+Source Han Serif SC Heavy（思源宋体 Heavy）
+Copyright 2017-2022 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.
+Licensed under the SIL Open Font License, Version 1.1.
+https://openfontlicense.org/open-font-license-official-text/
+
+本目录下的 SourceHanSerifSC-Heavy.ttf 是该字体的一份未修改副本，
+仅作为界面标题字随程序分发。许可证全文见：
+https://github.com/adobe-fonts/source-han-serif/blob/master/LICENSE.txt

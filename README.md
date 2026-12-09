@@ -2,13 +2,26 @@
 
 给一个网址，自动识别列表并抓成表格。**不用写选择器**，能批量、能看图、登录一次就能自动续跑。
 
-<p align="center"><img src="docs/screenshot-chart.png" width="900" alt="抓取结果与可视化"></p>
-
 ## 下载
 
 到 [Releases](https://github.com/iLi666578/universal-crawler/releases) 下最新的
-`pachong-x.y.z.exe`，双击即用（单文件约 24 MB，Windows 10 / 11）。
+`pachong-x.y.z.exe`，双击即用（单文件约 25 MB，Windows 10 / 11）。
 同目录有 `SHA256.txt`，下载后可以核一下。
+
+## 界面
+
+工作台是左边站点目录、右边输入网址直接抓；抓完在同一页出结果表、分页和 CSV。
+
+<p align="center">
+  <img src="docs/screenshot-home.png" width="880" alt="工作台首页">
+</p>
+
+<p align="center">
+  <img src="docs/screenshot-result.png" width="880" alt="抓取结果">
+</p>
+
+<sub>看不到图：GitHub 的图片域名（`raw.githubusercontent.com`、`camo.githubusercontent.com`）
+在国内经常连不上，仓库里的 `docs/screenshot-*.png` 就是原图，能访问时可直开。</sub>
 
 ## 30 秒上手
 
@@ -17,6 +30,7 @@
 3. 表格出来 → 「下载 CSV」；想看分布，点左下角的「柱状」
 
 需要 JS 的页面会自动开浏览器；如果渲染完还是空白，程序会去截**页面自己发的接口**。
+
 
 ## 能做什么
 
@@ -32,8 +46,6 @@
 | 礼貌抓取 | 请求预算、429 冷却、同一站点串行、浏览器并发上限 |
 
 ## 可视化
-
-<p align="center"><img src="docs/screenshot-batch.png" width="900" alt="批量抓取"></p>
 
 - 控件说人话：**分类（横轴）/ 数值（纵轴）**；切到饼图自动变成扇区 / 占比
 - 柱子顶部直接标数值，不用对着刻度估
@@ -97,6 +109,9 @@ python tools/build_exe.py
 python tools/make_shortcut.py     # 可选：桌面快捷方式
 ```
 
+改界面不用重新打包：在 exe 旁边放一个 `web/` 目录（内有 `index.html`），
+它的优先级高于打包进去的那份。改样式、改文案，刷新窗口就能看到。
+
 ## 自检
 
 不联网，几秒钟跑完；改完识别逻辑先跑这些：
@@ -123,3 +138,6 @@ POST /api/session/login    打开登录窗口
 
 只用于抓取公开可访问的内容。请遵守目标站点的 robots 与服务条款、控制请求频率；
 因使用产生的后果由使用者承担。
+
+界面标题字用的是思源宋体 Heavy（SIL OFL 1.1），随程序一起分发，许可证见
+`web/fonts/LICENSE.txt`。

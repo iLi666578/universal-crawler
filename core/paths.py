@@ -24,7 +24,15 @@ else:
     APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     RESOURCE_DIR = APP_DIR
 
-WEB_DIR = os.path.join(RESOURCE_DIR, "web")
+# 界面允许就地覆盖：exe 旁边的 web/ 优先于打包进去的那份。
+# 改文案、调样式这种事不该逼着人重新打包一遍 23 MB 的 exe；
+# 没有这个目录（比如只拷了 exe 给别人）就仍然用内置的。
+_LOCAL_WEB = os.path.join(APP_DIR, "web")
+WEB_DIR = (
+    _LOCAL_WEB
+    if os.path.isfile(os.path.join(_LOCAL_WEB, "index.html"))
+    else os.path.join(RESOURCE_DIR, "web")
+)
 ICON_FILE = os.path.join(RESOURCE_DIR, "assets", "app.ico")
 BUNDLED_ADAPTERS = os.path.join(RESOURCE_DIR, "adapters")
 

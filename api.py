@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from core.adapter import Adapter
@@ -67,7 +68,13 @@ except Exception:
 
 WEB_INDEX = os.path.join(WEB_DIR, "index.html")
 
-app = FastAPI(title="crawl", version="0.5.0")
+app = FastAPI(title="crawl", version="0.6.0")
+
+# 界面用到的静态资源（目前只有标题字体）。首页是直接把 index.html 读出来返回的，
+# 没有这行的话 /fonts/... 会 404，标题会悄悄退回系统宋体。
+_FONT_DIR = os.path.join(WEB_DIR, "fonts")
+if os.path.isdir(_FONT_DIR):
+    app.mount("/fonts", StaticFiles(directory=_FONT_DIR), name="fonts")
 
 # 允许直接用 file:// 打开 index.html 调试，线上可以收紧
 app.add_middleware(

@@ -59,39 +59,20 @@ def _service_version(port: int, timeout: float = 0.8) -> str | None:
         return None
 
 
-def _own_version() -> str | None:
-    try:
-        from api import app
+def pick_port(preferred: int = 8000) -> int:
+    """挑一个没人监听的端口，被占就往后顺延。
 
-        return app.version
-    except Exception:
-        return None
-
-
-def pick_port(preferred: int = 8000) -> tuple[int, bool]:
-    """返回 (端口, 是否复用了已在跑的服务)。
-
-    顺序很重要：先探端口再探健康。反过来的话，对一个只监听不响应的端口
-    发 HTTP 请求会把 backlog 占住，后续探测就误判成「端口空闲」。
-
-    只在**版本一致**时才复用：旧进程没关干净时，8000 上照样有人应答，
-    新窗口连上去看着是新的，后端跑的却是几天前的代码——这次"改了没生效"
-    就是它。版本对不上就换一个端口，自己起一份。
+    这里过去会「复用本机已经在跑的同一版本服务」，看着省一次启动，
+    实际是把窗口挂在了别人进程的生命周期上：服务是主进程里的线程，
+    那个进程一关，端口立刻消失。2026-12-05 23:12 就是这么坏的——
+    窗口 A 刚关，窗口 B 在同一秒探测到 A 还活着、判定可复用，
+    等 B 的 WebView2 去连时 A 已经退干净，页面只剩「拒绝连接」。
+    所以现在每个窗口都起自己的服务，端口冲突只影响选哪个端口。
     """
-    if not _port_open(preferred):
-        return preferred, False
-
-    running = _service_version(preferred)
-    mine = _own_version()
-    if running is not None and (mine is None or running == mine):
-        return preferred, True
-
-    if running is not None:
-        _log(f"端口 {preferred} 上是旧版本 {running}（当前 {mine}），换端口启动")
-    for candidate in range(8010, 8080):
+    for candidate in [preferred, *range(8010, 8080)]:
         if not _port_open(candidate):
-            return candidate, False
-    raise RuntimeError("8000-8080 没有可用端口")
+            return candidate
+    raise RuntimeError("8000-8079 没有可用端口")
 
 
 def serve(port: int) -> None:
@@ -171,19 +152,18 @@ def main() -> int:
         pass
 
     try:
-        port, reused = pick_port()
+        port = pick_port()
     except RuntimeError as exc:
         _log(f"端口选择失败：{exc}")
         return 1
 
-    if not reused:
-        threading.Thread(target=serve, args=(port,), daemon=True).start()
-        if not wait_ready(port):
-            _log("后端启动超时")
-            return 1
+    threading.Thread(target=serve, args=(port,), daemon=True).start()
+    if not wait_ready(port):
+        _log("后端启动超时")
+        return 1
 
     url = f"http://127.0.0.1:{port}/"
-    _log(f"启动 {APP_NAME} -> {url}（复用：{reused}）")
+    _log(f"启动 {APP_NAME} -> {url}")
 
     try:
         import webview
@@ -206,7 +186,7 @@ def main() -> int:
         width=1320,
         height=860,
         min_size=(1000, 640),
-        background_color="#F4F7F6",
+        background_color="#ECE7DC",
     )
     webview.start(_apply_icon, window)
     _log("窗口已关闭，退出")

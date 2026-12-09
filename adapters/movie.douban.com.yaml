@@ -1,0 +1,24 @@
+# 由「通用抓取」保存，2026-11-08 17:00
+# 站点改版后选择器可能要跟着改；改坏了删掉重存一份即可
+name: 豆瓣电影 Top 250
+source:
+  type: html
+  url: https://movie.douban.com/top250
+  items: ol.grid_view > li
+  base_url: https://movie.douban.com/top250
+key: 链接
+fields:
+  标题:
+    sel: span.title
+    attr: text
+  链接:
+    sel: div.hd a
+    attr: href
+    absolute: true
+  图片:
+    sel: a img
+    attr: src
+    absolute: true
+  摘要:
+    sel: span.other
+    attr: text
